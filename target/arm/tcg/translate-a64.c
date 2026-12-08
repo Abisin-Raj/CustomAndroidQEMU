@@ -2642,6 +2642,10 @@ static bool trans_HLT(DisasContext *s, arg_i *a)
      * it is required for halting debug disabled: it will UNDEF.
      * Secondly, "HLT 0xf000" is the A64 semihosting syscall instruction.
      */
+    if (a->imm == 0x484c && s->current_el == 0) {
+        gen_helper_arm64_hle_call(tcg_env, tcg_constant_i32(get_mem_index(s)));
+        return true;
+    }
     if (semihosting_enabled(s->current_el == 0) && a->imm == 0xf000) {
         gen_exception_internal_insn(s, EXCP_SEMIHOST);
     } else {

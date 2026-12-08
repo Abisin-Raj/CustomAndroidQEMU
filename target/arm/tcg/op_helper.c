@@ -25,6 +25,7 @@
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
 #include "cpregs.h"
+#include <zlib.h>
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -1235,5 +1236,481 @@ void HELPER(vesb)(CPUARMState *env)
         /* Clear pending virtual SError */
         env->cp15.hcr_el2 &= ~HCR_VSE;
         cpu_reset_interrupt(env_cpu(env), CPU_INTERRUPT_VSERR);
+    }
+}
+
+#define HLE_MAX_PAGES 64
+#define HLE_MAX_BYTES (HLE_MAX_PAGES * TARGET_PAGE_SIZE)
+#define HLE_Z_MAGIC 0x484C000000000000ULL
+#define HLE_Z_SLOTS 512
+
+typedef struct {
+    bool in_use;
+    z_stream strm;
+} HleZSlot;
+
+static HleZSlot hle_z_slots[HLE_Z_SLOTS];
+static QemuMutex hle_z_lock;
+static gsize hle_z_init_once;
+
+static void hle_z_ensure_init(void)
+{
+    if (g_once_init_enter(&hle_z_init_once)) {
+        qemu_mutex_init(&hle_z_lock);
+        g_once_init_leave(&hle_z_init_once, 1);
+    }
+}
+
+static bool hle_resolve_pages(CPUARMState *env, uint64_t addr, uint64_t len,
+                              MMUAccessType acc, uint32_t mmu_idx,
+                              uint8_t **pages, uint32_t *num_pages)
+{
+    if ((addr >> 56) != 0 || len > HLE_MAX_BYTES) {
+        return false;
+    }
+    if (len == 0) {
+        *num_pages = 0;
+        return true;
+    }
+    uint64_t start_page = addr & TARGET_PAGE_MASK;
+    uint64_t end_page = (addr + len - 1) & TARGET_PAGE_MASK;
+    if (end_page < start_page) {
+        return false; /* overflow */
+    }
+    uint32_t count = (uint32_t)(((end_page - start_page) >> TARGET_PAGE_BITS) + 1);
+    if (count > HLE_MAX_PAGES + 1) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t v = start_page + ((uint64_t)i << TARGET_PAGE_BITS);
+        void *h = tlb_vaddr_to_host(env, v, acc, (int)mmu_idx);
+        if (!h) {
+            return false;
+        }
+        pages[i] = (uint8_t *)h;
+    }
+    *num_pages = count;
+    return true;
+}
+
+void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
+{
+    uint64_t op = env->xregs[8];
+    uint8_t *dst_p[HLE_MAX_PAGES + 1];
+    uint8_t *src_p[HLE_MAX_PAGES + 1];
+    uint32_t nd = 0, ns = 0;
+
+    switch (op) {
+    case 1: /* memcpy(dst=x0, src=x1, len=x2) */
+    case 2: /* memmove(dst=x0, src=x1, len=x2) */ {
+        uint64_t dst = env->xregs[0];
+        uint64_t src = env->xregs[1];
+        uint64_t len = env->xregs[2];
+        if (len == 0) {
+            env->xregs[8] = 0;
+            return;
+        }
+        if (op == 1 && ((dst < src && dst + len > src) ||
+                        (src < dst && src + len > dst))) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (!hle_resolve_pages(env, dst, len, MMU_DATA_STORE, mmu_idx, dst_p, &nd) ||
+            !hle_resolve_pages(env, src, len, MMU_DATA_LOAD, mmu_idx, src_p, &ns)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (dst == src) {
+            env->xregs[8] = 0;
+            return;
+        }
+        if (dst > src && dst < src + len) {
+            /* Backward copy */
+            uint64_t rem = len;
+            while (rem > 0) {
+                uint64_t d_pos = dst + rem - 1;
+                uint64_t s_pos = src + rem - 1;
+                uint32_t d_off = (uint32_t)(d_pos & ~TARGET_PAGE_MASK);
+                uint32_t s_off = (uint32_t)(s_pos & ~TARGET_PAGE_MASK);
+                uint64_t chunk = d_off + 1;
+                if ((uint64_t)(s_off + 1) < chunk) chunk = s_off + 1;
+                if (rem < chunk) chunk = rem;
+                uint32_t di = (uint32_t)(((d_pos & TARGET_PAGE_MASK) - (dst & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+                uint32_t si = (uint32_t)(((s_pos & TARGET_PAGE_MASK) - (src & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+                memmove(dst_p[di] + d_off + 1 - chunk,
+                        src_p[si] + s_off + 1 - chunk, (size_t)chunk);
+                rem -= chunk;
+            }
+        } else {
+            /* Forward copy */
+            uint64_t off = 0;
+            while (off < len) {
+                uint64_t d_pos = dst + off;
+                uint64_t s_pos = src + off;
+                uint32_t d_off = (uint32_t)(d_pos & ~TARGET_PAGE_MASK);
+                uint32_t s_off = (uint32_t)(s_pos & ~TARGET_PAGE_MASK);
+                uint64_t chunk = TARGET_PAGE_SIZE - d_off;
+                if ((uint64_t)(TARGET_PAGE_SIZE - s_off) < chunk) chunk = TARGET_PAGE_SIZE - s_off;
+                if (len - off < chunk) chunk = len - off;
+                uint32_t di = (uint32_t)(((d_pos & TARGET_PAGE_MASK) - (dst & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+                uint32_t si = (uint32_t)(((s_pos & TARGET_PAGE_MASK) - (src & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+                memcpy(dst_p[di] + d_off, src_p[si] + s_off, (size_t)chunk);
+                off += chunk;
+            }
+        }
+        env->xregs[0] = dst;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 3: /* memset(dst=x0, c=x1, len=x2) */ {
+        uint64_t dst = env->xregs[0];
+        int c = (int)(env->xregs[1] & 0xff);
+        uint64_t len = env->xregs[2];
+        if (len == 0) {
+            env->xregs[8] = 0;
+            return;
+        }
+        if (!hle_resolve_pages(env, dst, len, MMU_DATA_STORE, mmu_idx, dst_p, &nd)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < len) {
+            uint64_t d_pos = dst + off;
+            uint32_t d_off = (uint32_t)(d_pos & ~TARGET_PAGE_MASK);
+            uint64_t chunk = TARGET_PAGE_SIZE - d_off;
+            if (len - off < chunk) chunk = len - off;
+            uint32_t di = (uint32_t)(((d_pos & TARGET_PAGE_MASK) - (dst & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            memset(dst_p[di] + d_off, c, (size_t)chunk);
+            off += chunk;
+        }
+        env->xregs[0] = dst;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 4: /* strlen(s=x0) */ {
+        uint64_t s = env->xregs[0];
+        if ((s >> 56) != 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t total = 0;
+        while (total < HLE_MAX_BYTES) {
+            uint64_t cur = s + total;
+            uint32_t p_off = (uint32_t)(cur & ~TARGET_PAGE_MASK);
+            uint32_t rem = TARGET_PAGE_SIZE - p_off;
+            uint8_t *h = (uint8_t *)tlb_vaddr_to_host(env, cur & TARGET_PAGE_MASK,
+                                                      MMU_DATA_LOAD, (int)mmu_idx);
+            if (!h) {
+                env->xregs[8] = 1;
+                return;
+            }
+            const uint8_t *z = (const uint8_t *)memchr(h + p_off, 0, rem);
+            if (z) {
+                env->xregs[0] = total + (uint64_t)(z - (h + p_off));
+                env->xregs[8] = 0;
+                return;
+            }
+            total += rem;
+        }
+        env->xregs[8] = 1;
+        return;
+    }
+    case 5: /* memcmp(s1=x0, s2=x1, len=x2) */ {
+        uint64_t s1 = env->xregs[0];
+        uint64_t s2 = env->xregs[1];
+        uint64_t len = env->xregs[2];
+        if (len == 0 || s1 == s2) {
+            env->xregs[0] = 0;
+            env->xregs[8] = 0;
+            return;
+        }
+        if (!hle_resolve_pages(env, s1, len, MMU_DATA_LOAD, mmu_idx, dst_p, &nd) ||
+            !hle_resolve_pages(env, s2, len, MMU_DATA_LOAD, mmu_idx, src_p, &ns)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < len) {
+            uint64_t p1 = s1 + off;
+            uint64_t p2 = s2 + off;
+            uint32_t o1 = (uint32_t)(p1 & ~TARGET_PAGE_MASK);
+            uint32_t o2 = (uint32_t)(p2 & ~TARGET_PAGE_MASK);
+            uint64_t chunk = TARGET_PAGE_SIZE - o1;
+            if ((uint64_t)(TARGET_PAGE_SIZE - o2) < chunk) chunk = TARGET_PAGE_SIZE - o2;
+            if (len - off < chunk) chunk = len - off;
+            uint32_t i1 = (uint32_t)(((p1 & TARGET_PAGE_MASK) - (s1 & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            uint32_t i2 = (uint32_t)(((p2 & TARGET_PAGE_MASK) - (s2 & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            int r = memcmp(dst_p[i1] + o1, src_p[i2] + o2, (size_t)chunk);
+            if (r != 0) {
+                env->xregs[0] = (uint64_t)(int64_t)r;
+                env->xregs[8] = 0;
+                return;
+            }
+            off += chunk;
+        }
+        env->xregs[0] = 0;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 6: /* strcmp(s1=x0, s2=x1) */ {
+        uint64_t s1 = env->xregs[0];
+        uint64_t s2 = env->xregs[1];
+        if (s1 == s2) {
+            env->xregs[0] = 0;
+            env->xregs[8] = 0;
+            return;
+        }
+        if ((s1 >> 56) != 0 || (s2 >> 56) != 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < HLE_MAX_BYTES) {
+            uint64_t p1 = s1 + off;
+            uint64_t p2 = s2 + off;
+            uint32_t o1 = (uint32_t)(p1 & ~TARGET_PAGE_MASK);
+            uint32_t o2 = (uint32_t)(p2 & ~TARGET_PAGE_MASK);
+            uint32_t chunk = TARGET_PAGE_SIZE - o1;
+            if ((TARGET_PAGE_SIZE - o2) < chunk) chunk = TARGET_PAGE_SIZE - o2;
+            uint8_t *h1 = (uint8_t *)tlb_vaddr_to_host(env, p1 & TARGET_PAGE_MASK,
+                                                       MMU_DATA_LOAD, (int)mmu_idx);
+            uint8_t *h2 = (uint8_t *)tlb_vaddr_to_host(env, p2 & TARGET_PAGE_MASK,
+                                                       MMU_DATA_LOAD, (int)mmu_idx);
+            if (!h1 || !h2) {
+                env->xregs[8] = 1;
+                return;
+            }
+            const uint8_t *b1 = h1 + o1;
+            const uint8_t *b2 = h2 + o2;
+            for (uint32_t i = 0; i < chunk; i++) {
+                uint8_t c1 = b1[i];
+                uint8_t c2 = b2[i];
+                if (c1 != c2 || c1 == 0) {
+                    env->xregs[0] = (uint64_t)(int64_t)((int)c1 - (int)c2);
+                    env->xregs[8] = 0;
+                    return;
+                }
+            }
+            off += chunk;
+        }
+        env->xregs[8] = 1;
+        return;
+    }
+    case 7: /* uncompress(dst=x0, dstLen=x1, src=x2, srcLen=x3) -> x0=zret, x1=written */ {
+        uint64_t dst = env->xregs[0];
+        uint64_t dst_len = env->xregs[1];
+        uint64_t src = env->xregs[2];
+        uint64_t src_len = env->xregs[3];
+        if (!hle_resolve_pages(env, dst, dst_len, MMU_DATA_STORE, mmu_idx, dst_p, &nd) ||
+            !hle_resolve_pages(env, src, src_len, MMU_DATA_LOAD, mmu_idx, src_p, &ns)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        int zret = inflateInit(&zs);
+        if (zret != Z_OK) {
+            env->xregs[0] = (uint64_t)(int64_t)zret;
+            env->xregs[1] = 0;
+            env->xregs[8] = 0;
+            return;
+        }
+        uint64_t in_off = 0, out_off = 0;
+        while (true) {
+            uint64_t s_pos = src + in_off;
+            uint64_t d_pos = dst + out_off;
+            uint32_t s_pg_off = (uint32_t)(s_pos & ~TARGET_PAGE_MASK);
+            uint32_t d_pg_off = (uint32_t)(d_pos & ~TARGET_PAGE_MASK);
+            uInt s_chunk = (in_off < src_len) ? (uInt)MIN(src_len - in_off, (uint64_t)(TARGET_PAGE_SIZE - s_pg_off)) : 0;
+            uInt d_chunk = (out_off < dst_len) ? (uInt)MIN(dst_len - out_off, (uint64_t)(TARGET_PAGE_SIZE - d_pg_off)) : 0;
+            uint32_t si = (in_off < src_len) ? (uint32_t)(((s_pos & TARGET_PAGE_MASK) - (src & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS) : 0;
+            uint32_t di = (out_off < dst_len) ? (uint32_t)(((d_pos & TARGET_PAGE_MASK) - (dst & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS) : 0;
+            zs.next_in = s_chunk ? (Bytef *)(src_p[si] + s_pg_off) : Z_NULL;
+            zs.avail_in = s_chunk;
+            zs.next_out = d_chunk ? (Bytef *)(dst_p[di] + d_pg_off) : Z_NULL;
+            zs.avail_out = d_chunk;
+            zret = inflate(&zs, Z_FINISH);
+            in_off += (s_chunk - zs.avail_in);
+            out_off += (d_chunk - zs.avail_out);
+            if (zret == Z_STREAM_END) {
+                zret = Z_OK;
+                break;
+            }
+            if (zret == Z_OK || zret == Z_BUF_ERROR) {
+                if (in_off >= src_len && out_off >= dst_len) {
+                    zret = Z_BUF_ERROR;
+                    break;
+                }
+                if (zs.avail_out == 0 && out_off >= dst_len) {
+                    zret = Z_BUF_ERROR;
+                    break;
+                }
+                if (zs.avail_in == 0 && in_off >= src_len && zret == Z_BUF_ERROR) {
+                    zret = Z_DATA_ERROR;
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        inflateEnd(&zs);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[1] = out_off;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 8: /* hle_inflate_init2(windowBits=x0) -> x0=handle */ {
+        int wb = (int)(int64_t)env->xregs[0];
+        hle_z_ensure_init();
+        int idx = -1;
+        qemu_mutex_lock(&hle_z_lock);
+        for (int i = 0; i < HLE_Z_SLOTS; i++) {
+            if (!hle_z_slots[i].in_use) {
+                memset(&hle_z_slots[i].strm, 0, sizeof(z_stream));
+                if (inflateInit2(&hle_z_slots[i].strm, wb) == Z_OK) {
+                    hle_z_slots[i].in_use = true;
+                    idx = i;
+                }
+                break;
+            }
+        }
+        qemu_mutex_unlock(&hle_z_lock);
+        if (idx < 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        env->xregs[0] = HLE_Z_MAGIC | (uint64_t)idx;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 9: /* hle_inflate(handle=x0, in=x1, in_len=x2, out=x3, out_len=x4, flush=x5) -> x0=in_used, x1=out_used, x2=zret */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_Z_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_Z_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t in_addr = env->xregs[1];
+        uint64_t in_len = env->xregs[2];
+        uint64_t out_addr = env->xregs[3];
+        uint64_t out_len = env->xregs[4];
+        int flush = (int)(int64_t)env->xregs[5];
+        if ((in_addr >> 56) != 0 || (out_addr >> 56) != 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_z_lock);
+        if (!hle_z_slots[idx].in_use) {
+            qemu_mutex_unlock(&hle_z_lock);
+            env->xregs[8] = 1;
+            return;
+        }
+        z_stream *zs = &hle_z_slots[idx].strm;
+        uint64_t in_off = 0, out_off = 0;
+        int zret = Z_OK;
+        bool did_any = false;
+        while (true) {
+            void *h_in = NULL;
+            void *h_out = NULL;
+            uInt s_chunk = 0, d_chunk = 0;
+            if (in_off < in_len) {
+                uint64_t cur_in = in_addr + in_off;
+                uint32_t pg_off = (uint32_t)(cur_in & ~TARGET_PAGE_MASK);
+                h_in = tlb_vaddr_to_host(env, cur_in & TARGET_PAGE_MASK, MMU_DATA_LOAD, (int)mmu_idx);
+                if (!h_in) break;
+                s_chunk = (uInt)MIN(in_len - in_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+                h_in = (uint8_t *)h_in + pg_off;
+            }
+            if (out_off < out_len) {
+                uint64_t cur_out = out_addr + out_off;
+                uint32_t pg_off = (uint32_t)(cur_out & ~TARGET_PAGE_MASK);
+                h_out = tlb_vaddr_to_host(env, cur_out & TARGET_PAGE_MASK, MMU_DATA_STORE, (int)mmu_idx);
+                if (!h_out) break;
+                d_chunk = (uInt)MIN(out_len - out_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+                h_out = (uint8_t *)h_out + pg_off;
+            }
+            zs->next_in = (Bytef *)h_in;
+            zs->avail_in = s_chunk;
+            zs->next_out = (Bytef *)h_out;
+            zs->avail_out = d_chunk;
+            int step_flush = (in_off + s_chunk >= in_len && out_off + d_chunk >= out_len) ? flush : Z_NO_FLUSH;
+            zret = inflate(zs, step_flush);
+            did_any = true;
+            in_off += (s_chunk - zs->avail_in);
+            out_off += (d_chunk - zs->avail_out);
+            if (zret != Z_OK && zret != Z_BUF_ERROR) break;
+            if ((in_off >= in_len && zs->avail_in == 0) || (out_off >= out_len && zs->avail_out == 0)) {
+                if (zs->avail_out > 0 || out_off >= out_len) break;
+            }
+            if (s_chunk == 0 && d_chunk == 0) break;
+        }
+        qemu_mutex_unlock(&hle_z_lock);
+        if (!did_any && (in_len > 0 || out_len > 0)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        env->xregs[0] = in_off;
+        env->xregs[1] = out_off;
+        env->xregs[2] = (uint64_t)(int64_t)zret;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 10: /* hle_inflate_end(handle=x0) -> x0=zret */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_Z_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_Z_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_z_lock);
+        int zret = Z_STREAM_ERROR;
+        if (hle_z_slots[idx].in_use) {
+            zret = inflateEnd(&hle_z_slots[idx].strm);
+            hle_z_slots[idx].in_use = false;
+        }
+        qemu_mutex_unlock(&hle_z_lock);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 11: /* hle_inflate_reset2(handle=x0, wb=x1, has_wb=x2) -> x0=zret */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_Z_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_Z_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        int wb = (int)(int64_t)env->xregs[1];
+        int has_wb = (int)env->xregs[2];
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_z_lock);
+        int zret = Z_STREAM_ERROR;
+        if (hle_z_slots[idx].in_use) {
+            zret = has_wb ? inflateReset2(&hle_z_slots[idx].strm, wb)
+                          : inflateReset(&hle_z_slots[idx].strm);
+        }
+        qemu_mutex_unlock(&hle_z_lock);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[8] = 0;
+        return;
+    }
+    default:
+        env->xregs[8] = 1;
+        return;
     }
 }
