@@ -2220,7 +2220,8 @@ int sd_do_command(SDState *sd, SDRequest *req,
         req->cmd &= 0x3f;
     }
 
-    if (sd->state == sd_sleep_state && req->cmd) {
+    if (sd->state == sd_sleep_state && req->cmd &&
+        !(sd_is_emmc(sd) && req->cmd == 5)) {
         qemu_log_mask(LOG_GUEST_ERROR, "SD: Card is sleeping\n");
         rtype = sd_r0;
         goto send_response;

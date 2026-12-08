@@ -157,7 +157,9 @@ if have_system
     endif
 
     tests += {
-      'test-qdev-global-props': [qom, hwcore]
+      'test-qdev-global-props': [qom, hwcore],
+      'test-sd-emmc-sleep': [qom, hwcore, testblock, migration,
+                             meson.project_source_root() / 'hw/sd/sd.c']
     }
   endif
 endif
