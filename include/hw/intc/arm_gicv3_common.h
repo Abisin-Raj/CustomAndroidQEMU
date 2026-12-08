@@ -296,6 +296,9 @@ struct GICv3State {
     GICv3CPUState *cpu;
     /* List of all ITSes connected to this GIC */
     GPtrArray *itslist;
+
+    uint32_t log_level;
+    FILE *log_file;
 };
 
 #define GICV3_BITMAP_ACCESSORS(BMP)                                     \

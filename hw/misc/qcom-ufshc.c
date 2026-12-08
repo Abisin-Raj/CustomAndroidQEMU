@@ -12,6 +12,7 @@
 #include "exec/address-spaces.h"
 #include "exec/cpu-common.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
@@ -21,8 +22,9 @@
 #include "exec/tb-flush.h"
 
 
+static uint32_t ufs_log_level;
 static FILE *ufs_log_file = NULL;
-static void ufs_log(const char *fmt, ...) {
+static void G_GNUC_PRINTF(1, 2) ufs_log_impl(const char *fmt, ...) {
   if (!ufs_log_file) {
     ufs_log_file = fopen("C:\\qemu_work\\ufs_debug.log", "a");
   }
@@ -34,6 +36,13 @@ static void ufs_log(const char *fmt, ...) {
     fflush(ufs_log_file);
   }
 }
+
+#define ufs_log(fmt, ...)                               \
+  do {                                                  \
+    if (unlikely(ufs_log_level > 0)) {                  \
+      ufs_log_impl(fmt, ## __VA_ARGS__);                \
+    }                                                   \
+  } while (0)
 
 #define TYPE_QCOM_UFSHC "qcom-ufshc"
 OBJECT_DECLARE_SIMPLE_TYPE(QcomUfsState, QCOM_UFSHC)
@@ -185,6 +194,8 @@ struct QcomUfsState {
 
   /* Dev Cmd Completion Delivery */
   uint64_t dev_cmd_wait_va;
+
+  uint32_t log_level;
 };
 
 /* Update IRQ status according to (INTERRUPT_STATUS & INTERRUPT_ENABLE) */
@@ -1516,11 +1527,26 @@ static void qcom_ufs_realize(DeviceState *dev, Error **errp) {
   s->transfer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qcom_ufs_transfer_bh, s);
   s->tm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qcom_ufs_tm_bh, s);
 
-  if (!ufs_log_file) {
-    ufs_log_file = fopen("C:\\qemu_work\\ufs_debug.log", "a");
+  ufs_log_level = s->log_level;
+  if (unlikely(s->log_level > 0)) {
+    if (!ufs_log_file) {
+      ufs_log_file = fopen("C:\\qemu_work\\ufs_debug.log", "a");
+    }
     ufs_log("=== QEMU Qualcomm UFS Controller Realized ===\n");
   }
 }
+
+static void qcom_ufs_finalize(Object *obj) {
+  if (ufs_log_file) {
+    fclose(ufs_log_file);
+    ufs_log_file = NULL;
+  }
+}
+
+static Property qcom_ufs_properties[] = {
+    DEFINE_PROP_UINT32("log-level", QcomUfsState, log_level, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
 
 static void qcom_ufs_class_init(ObjectClass *klass, void *data) {
   DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1528,12 +1554,14 @@ static void qcom_ufs_class_init(ObjectClass *klass, void *data) {
   dc->realize = qcom_ufs_realize;
   dc->reset = qcom_ufs_reset;
   dc->desc = "Qualcomm SM6150 UFS Host Controller and QMP PHY";
+  device_class_set_props(dc, qcom_ufs_properties);
 }
 
 static const TypeInfo qcom_ufs_info = {
     .name = TYPE_QCOM_UFSHC,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(QcomUfsState),
+    .instance_finalize = qcom_ufs_finalize,
     .class_init = qcom_ufs_class_init,
 };
 

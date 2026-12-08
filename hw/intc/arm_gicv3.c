@@ -18,8 +18,24 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "hw/qdev-properties.h"
 #include "hw/intc/arm_gicv3.h"
 #include "gicv3_internal.h"
+
+static void G_GNUC_PRINTF(2, 3)
+gicv3_ufs_log(GICv3State *s, const char *fmt, ...)
+{
+    if (!s->log_file) {
+        s->log_file = fopen("C:\\qemu_work\\gic_ufs_debug.log", "a");
+    }
+    if (s->log_file) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(s->log_file, fmt, ap);
+        va_end(ap);
+        fflush(s->log_file);
+    }
+}
 
 static bool irqbetter(GICv3CPUState *cs, int irq, uint8_t prio, bool nmi)
 {
@@ -382,43 +398,34 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
 
     if (irq < (s->num_irq - GIC_INTERNAL)) {
         /* external interrupt (SPI) */
-        if (irq == 200) {
-            FILE *f = fopen("C:\\qemu_work\\ufs_debug.log", "a");
-            if (f) {
-                int intid = irq + GIC_INTERNAL;
-                int base = intid & ~0x1f;
-                int bit = intid & 0x1f;
-                uint32_t pending = *gic_bmp_ptr32(s->pending, base);
-                uint32_t edge_trigger = *gic_bmp_ptr32(s->edge_trigger, base);
-                uint32_t lvl = *gic_bmp_ptr32(s->level, base);
-                uint32_t group = *gic_bmp_ptr32(s->group, base);
-                uint32_t grpmod = *gic_bmp_ptr32(s->grpmod, base);
-                uint32_t enable = *gic_bmp_ptr32(s->enabled, base);
-                uint32_t active = *gic_bmp_ptr32(s->active, base);
-                uint32_t pend = gicd_int_pending(s, base);
-                fprintf(f, "[GIC_UFS_DETAIL] intid=%d: level_arg=%d, bmp_lvl=%d, edge=%d, en=%d, act=%d, grp=%d, grpmod=%d, gicd_ctlr=0x%x, pend=%d\n",
-                        intid, level, (lvl >> bit) & 1, (edge_trigger >> bit) & 1,
-                        (enable >> bit) & 1, (active >> bit) & 1, (group >> bit) & 1,
-                        (grpmod >> bit) & 1, s->gicd_ctlr, (pend >> bit) & 1);
-                fclose(f);
-            }
+        if (unlikely(s->log_level > 0) && irq == 200) {
+            int intid = irq + GIC_INTERNAL;
+            int base = intid & ~0x1f;
+            int bit = intid & 0x1f;
+            uint32_t edge_trigger = *gic_bmp_ptr32(s->edge_trigger, base);
+            uint32_t lvl = *gic_bmp_ptr32(s->level, base);
+            uint32_t group = *gic_bmp_ptr32(s->group, base);
+            uint32_t grpmod = *gic_bmp_ptr32(s->grpmod, base);
+            uint32_t enable = *gic_bmp_ptr32(s->enabled, base);
+            uint32_t active = *gic_bmp_ptr32(s->active, base);
+            uint32_t pend = gicd_int_pending(s, base);
+            gicv3_ufs_log(s, "[GIC_UFS_DETAIL] intid=%d: level_arg=%d, bmp_lvl=%d, edge=%d, en=%d, act=%d, grp=%d, grpmod=%d, gicd_ctlr=0x%x, pend=%d\n",
+                          intid, level, (lvl >> bit) & 1, (edge_trigger >> bit) & 1,
+                          (enable >> bit) & 1, (active >> bit) & 1, (group >> bit) & 1,
+                          (grpmod >> bit) & 1, s->gicd_ctlr, (pend >> bit) & 1);
         }
         gicv3_dist_set_irq(s, irq + GIC_INTERNAL, level);
-        if (irq == 200) {
-            FILE *f = fopen("C:\\qemu_work\\ufs_debug.log", "a");
-            if (f) {
-                int intid = irq + GIC_INTERNAL;
-                int base = intid & ~0x1f;
-                int bit = intid & 0x1f;
-                uint32_t lvl = *gic_bmp_ptr32(s->level, base);
-                uint32_t group = *gic_bmp_ptr32(s->group, base);
-                uint32_t enable = *gic_bmp_ptr32(s->enabled, base);
-                uint32_t pend = gicd_int_pending(s, base);
-                fprintf(f, "[GIC_UFS_AFTER] intid=%d: bmp_lvl=%d, en=%d, grp=%d, gicd_ctlr=0x%x, pend=%d, cs0_hppi_irq=%d, prio=%d\n",
-                        intid, (lvl >> bit) & 1, (enable >> bit) & 1, (group >> bit) & 1,
-                        s->gicd_ctlr, (pend >> bit) & 1, s->cpu[0].hppi.irq, s->cpu[0].hppi.prio);
-                fclose(f);
-            }
+        if (unlikely(s->log_level > 0) && irq == 200) {
+            int intid = irq + GIC_INTERNAL;
+            int base = intid & ~0x1f;
+            int bit = intid & 0x1f;
+            uint32_t lvl = *gic_bmp_ptr32(s->level, base);
+            uint32_t group = *gic_bmp_ptr32(s->group, base);
+            uint32_t enable = *gic_bmp_ptr32(s->enabled, base);
+            uint32_t pend = gicd_int_pending(s, base);
+            gicv3_ufs_log(s, "[GIC_UFS_AFTER] intid=%d: bmp_lvl=%d, en=%d, grp=%d, gicd_ctlr=0x%x, pend=%d, cs0_hppi_irq=%d, prio=%d\n",
+                          intid, (lvl >> bit) & 1, (enable >> bit) & 1, (group >> bit) & 1,
+                          s->gicd_ctlr, (pend >> bit) & 1, s->cpu[0].hppi.irq, s->cpu[0].hppi.prio);
         }
     } else {
         /* per-cpu interrupt (PPI) */
@@ -487,7 +494,26 @@ static void arm_gic_realize(DeviceState *dev, Error **errp)
     gicv3_init_irqs_and_mmio(s, gicv3_set_irq, gic_ops);
 
     gicv3_init_cpuif(s);
+
+    if (unlikely(s->log_level > 0) && !s->log_file) {
+        s->log_file = fopen("C:\\qemu_work\\gic_ufs_debug.log", "a");
+    }
 }
+
+static void arm_gicv3_finalize(Object *obj)
+{
+    GICv3State *s = ARM_GICV3(obj);
+
+    if (s->log_file) {
+        fclose(s->log_file);
+        s->log_file = NULL;
+    }
+}
+
+static Property arm_gicv3_properties[] = {
+    DEFINE_PROP_UINT32("log-level", GICv3State, log_level, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
 
 static void arm_gicv3_class_init(ObjectClass *klass, void *data)
 {
@@ -496,6 +522,7 @@ static void arm_gicv3_class_init(ObjectClass *klass, void *data)
     ARMGICv3Class *agc = ARM_GICV3_CLASS(klass);
 
     agcc->post_load = arm_gicv3_post_load;
+    device_class_set_props(dc, arm_gicv3_properties);
     device_class_set_parent_realize(dc, arm_gic_realize, &agc->parent_realize);
 }
 
@@ -503,6 +530,7 @@ static const TypeInfo arm_gicv3_info = {
     .name = TYPE_ARM_GICV3,
     .parent = TYPE_ARM_GICV3_COMMON,
     .instance_size = sizeof(GICv3State),
+    .instance_finalize = arm_gicv3_finalize,
     .class_init = arm_gicv3_class_init,
     .class_size = sizeof(ARMGICv3Class),
 };
