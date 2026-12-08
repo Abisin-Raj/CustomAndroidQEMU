@@ -224,13 +224,44 @@ struct VirtIOGPUClass {
     void (*resource_destroy)(VirtIOGPU *g,
                              struct virtio_gpu_simple_resource *res,
                              Error **errp);
+    int (*save_resources)(VirtIOGPU *g, QEMUFile *f);
+    int (*load_resources)(VirtIOGPU *g, QEMUFile *f);
 };
+
+typedef struct VirtIOGPUVirglRes {
+    uint32_t resource_id;
+    uint32_t target;
+    uint32_t format;
+    uint32_t bind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t array_size;
+    uint32_t last_level;
+    uint32_t nr_samples;
+    uint32_t flags;
+    uint32_t iov_cnt;
+    uint64_t *addrs;
+    uint32_t *lens;
+    QTAILQ_ENTRY(VirtIOGPUVirglRes) next;
+} VirtIOGPUVirglRes;
+
+typedef struct VirtIOGPUVirglCtx {
+    uint32_t ctx_id;
+    uint32_t nlen;
+    char debug_name[64];
+    QTAILQ_ENTRY(VirtIOGPUVirglCtx) next;
+} VirtIOGPUVirglCtx;
 
 struct VirtIOGPUGL {
     struct VirtIOGPU parent_obj;
 
     bool renderer_inited;
     bool renderer_reset;
+    bool virgl_pending_restore;
+    uint32_t virgl_ctx_count;
+    QTAILQ_HEAD(, VirtIOGPUVirglRes) virgl_reslist;
+    QTAILQ_HEAD(, VirtIOGPUVirglCtx) virgl_ctxlist;
 };
 
 struct VhostUserGPU {
@@ -338,5 +369,9 @@ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
 void virtio_gpu_virgl_reset(VirtIOGPU *g);
 int virtio_gpu_virgl_init(VirtIOGPU *g);
 int virtio_gpu_virgl_get_num_capsets(VirtIOGPU *g);
+int virtio_gpu_virgl_save(VirtIOGPU *g, QEMUFile *f);
+int virtio_gpu_virgl_load(VirtIOGPU *g, QEMUFile *f);
+void virtio_gpu_virgl_restore_state(VirtIOGPU *g);
+void virtio_gpu_virgl_clear_resources(VirtIOGPU *g);
 
 #endif

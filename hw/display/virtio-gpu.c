@@ -1222,8 +1222,17 @@ static int virtio_gpu_save(QEMUFile *f, void *opaque, size_t size,
                            const VMStateField *field, JSONWriter *vmdesc)
 {
     VirtIOGPU *g = opaque;
+    VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
     struct virtio_gpu_simple_resource *res;
-    int i;
+    int i, ret;
+
+    if (vgc->save_resources) {
+        ret = vgc->save_resources(g, f);
+        if (ret < 0) {
+            return ret;
+        }
+        return vmstate_save_state(f, &vmstate_virtio_gpu_scanouts, g, NULL);
+    }
 
     /* in 2d mode we should never find unprocessed commands here */
     assert(QTAILQ_EMPTY(&g->cmdq));
@@ -1282,10 +1291,20 @@ static int virtio_gpu_load(QEMUFile *f, void *opaque, size_t size,
                            const VMStateField *field)
 {
     VirtIOGPU *g = opaque;
+    VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
     struct virtio_gpu_simple_resource *res;
     uint32_t resource_id, pformat;
     void *bits = NULL;
-    int i;
+    int i, ret;
+
+    if (vgc->load_resources) {
+        ret = vgc->load_resources(g, f);
+        if (ret < 0) {
+            return ret;
+        }
+        vmstate_load_state(f, &vmstate_virtio_gpu_scanouts, g, 1);
+        return 0;
+    }
 
     g->hostmem = 0;
 

@@ -128,7 +128,7 @@ void egl_fb_setup_new_tex(egl_fb *fb, int width, int height)
     glGenTextures(1, &texture);
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height,
-                 0, GL_BGRA, GL_UNSIGNED_BYTE, 0);
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
 
     egl_fb_setup_for_tex(fb, width, height, texture, true);
 }
@@ -164,12 +164,34 @@ void egl_fb_blit(egl_fb *dst, egl_fb *src, bool flip)
                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
 }
 
+static void egl_swizzle_rgba_to_bgra(uint8_t *data, int width, int height,
+                                     int stride)
+{
+    for (int y = 0; y < height; y++) {
+        uint8_t *row = data + y * stride;
+        for (int x = 0; x < width; x++) {
+            uint8_t r = row[x * 4 + 0];
+            row[x * 4 + 0] = row[x * 4 + 2];
+            row[x * 4 + 2] = r;
+        }
+    }
+}
+
 void egl_fb_read(DisplaySurface *dst, egl_fb *src)
 {
+    int width = surface_width(dst);
+    int height = surface_height(dst);
+    bool is_es = (qemu_egl_mode == DISPLAYGL_MODE_ES);
+
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src->framebuffer);
     glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
-    glReadPixels(0, 0, surface_width(dst), surface_height(dst),
-                 GL_BGRA, GL_UNSIGNED_BYTE, surface_data(dst));
+    glReadPixels(0, 0, width, height,
+                 is_es ? GL_RGBA : GL_BGRA, GL_UNSIGNED_BYTE,
+                 surface_data(dst));
+    if (is_es) {
+        egl_swizzle_rgba_to_bgra(surface_data(dst), width, height,
+                                 surface_stride(dst));
+    }
 }
 
 void egl_fb_read_rect(DisplaySurface *dst, egl_fb *src, int x, int y, int w, int h)
@@ -614,7 +636,11 @@ EGLContext qemu_egl_init_ctx(void)
         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
         EGL_NONE
     };
-    static const EGLint ctx_att_gles[] = {
+    static const EGLint ctx_att_gles3[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 3,
+        EGL_NONE
+    };
+    static const EGLint ctx_att_gles2[] = {
         EGL_CONTEXT_CLIENT_VERSION, 2,
         EGL_NONE
     };
@@ -622,8 +648,17 @@ EGLContext qemu_egl_init_ctx(void)
     EGLContext ectx;
     EGLBoolean b;
 
-    ectx = eglCreateContext(qemu_egl_display, qemu_egl_config, EGL_NO_CONTEXT,
-                            gles ? ctx_att_gles : ctx_att_core);
+    if (gles) {
+        ectx = eglCreateContext(qemu_egl_display, qemu_egl_config,
+                                EGL_NO_CONTEXT, ctx_att_gles3);
+        if (ectx == EGL_NO_CONTEXT) {
+            ectx = eglCreateContext(qemu_egl_display, qemu_egl_config,
+                                    EGL_NO_CONTEXT, ctx_att_gles2);
+        }
+    } else {
+        ectx = eglCreateContext(qemu_egl_display, qemu_egl_config,
+                                EGL_NO_CONTEXT, ctx_att_core);
+    }
     if (ectx == EGL_NO_CONTEXT) {
         error_report("egl: eglCreateContext failed");
         return NULL;

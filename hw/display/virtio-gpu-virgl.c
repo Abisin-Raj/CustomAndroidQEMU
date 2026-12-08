@@ -17,6 +17,8 @@
 #include "trace.h"
 #include "hw/virtio/virtio.h"
 #include "hw/virtio/virtio-gpu.h"
+#include "migration/qemu-file-types.h"
+#include "sysemu/dma.h"
 
 #include "ui/egl-helpers.h"
 
@@ -29,6 +31,64 @@ virgl_get_egl_display(G_GNUC_UNUSED void *cookie)
     return qemu_egl_display;
 }
 #endif
+
+static VirtIOGPUVirglRes *virgl_find_res(VirtIOGPUGL *gl, uint32_t resource_id)
+{
+    VirtIOGPUVirglRes *res;
+    QTAILQ_FOREACH(res, &gl->virgl_reslist, next) {
+        if (res->resource_id == resource_id) {
+            return res;
+        }
+    }
+    return NULL;
+}
+
+static void virgl_track_res_create(VirtIOGPU *g, uint32_t resource_id,
+                                   const struct virgl_renderer_resource_create_args *args)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUVirglRes *res = virgl_find_res(gl, resource_id);
+    if (!res) {
+        res = g_new0(VirtIOGPUVirglRes, 1);
+        QTAILQ_INSERT_TAIL(&gl->virgl_reslist, res, next);
+    }
+    res->resource_id = resource_id;
+    res->target = args->target;
+    res->format = args->format;
+    res->bind = args->bind;
+    res->width = args->width;
+    res->height = args->height;
+    res->depth = args->depth;
+    res->array_size = args->array_size;
+    res->last_level = args->last_level;
+    res->nr_samples = args->nr_samples;
+    res->flags = args->flags;
+}
+
+static void virgl_free_res_iov(VirtIOGPUVirglRes *res)
+{
+    g_free(res->addrs);
+    g_free(res->lens);
+    res->addrs = NULL;
+    res->lens = NULL;
+    res->iov_cnt = 0;
+}
+
+void virtio_gpu_virgl_clear_resources(VirtIOGPU *g)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUVirglRes *res, *tmp;
+    QTAILQ_FOREACH_SAFE(res, &gl->virgl_reslist, next, tmp) {
+        QTAILQ_REMOVE(&gl->virgl_reslist, res, next);
+        virgl_free_res_iov(res);
+        g_free(res);
+    }
+    VirtIOGPUVirglCtx *ctx, *ctmp;
+    QTAILQ_FOREACH_SAFE(ctx, &gl->virgl_ctxlist, next, ctmp) {
+        QTAILQ_REMOVE(&gl->virgl_ctxlist, ctx, next);
+        g_free(ctx);
+    }
+}
 
 static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
                                          struct virtio_gpu_ctrl_command *cmd)
@@ -51,7 +111,9 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
     args.last_level = 0;
     args.nr_samples = 0;
     args.flags = VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP;
-    virgl_renderer_resource_create(&args, NULL, 0);
+    if (virgl_renderer_resource_create(&args, NULL, 0) == 0) {
+        virgl_track_res_create(g, c2d.resource_id, &args);
+    }
 }
 
 static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
@@ -75,7 +137,9 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
     args.last_level = c3d.last_level;
     args.nr_samples = c3d.nr_samples;
     args.flags = c3d.flags;
-    virgl_renderer_resource_create(&args, NULL, 0);
+    if (virgl_renderer_resource_create(&args, NULL, 0) == 0) {
+        virgl_track_res_create(g, c3d.resource_id, &args);
+    }
 }
 
 static void virgl_cmd_resource_unref(VirtIOGPU *g,
@@ -95,6 +159,12 @@ static void virgl_cmd_resource_unref(VirtIOGPU *g,
         virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
     }
     virgl_renderer_resource_unref(unref.resource_id);
+    VirtIOGPUVirglRes *res = virgl_find_res(VIRTIO_GPU_GL(g), unref.resource_id);
+    if (res) {
+        QTAILQ_REMOVE(&VIRTIO_GPU_GL(g)->virgl_reslist, res, next);
+        virgl_free_res_iov(res);
+        g_free(res);
+    }
 }
 
 static void virgl_cmd_context_create(VirtIOGPU *g,
@@ -106,8 +176,17 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
     trace_virtio_gpu_cmd_ctx_create(cc.hdr.ctx_id,
                                     cc.debug_name);
 
-    virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen,
-                                  cc.debug_name);
+    if (virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen,
+                                      cc.debug_name) == 0) {
+        VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+        VirtIOGPUVirglCtx *ctx = g_new0(VirtIOGPUVirglCtx, 1);
+        ctx->ctx_id = cc.hdr.ctx_id;
+        ctx->nlen = cc.nlen < 63 ? cc.nlen : 63;
+        memcpy(ctx->debug_name, cc.debug_name, ctx->nlen);
+        ctx->debug_name[ctx->nlen] = '\0';
+        QTAILQ_INSERT_TAIL(&gl->virgl_ctxlist, ctx, next);
+        gl->virgl_ctx_count++;
+    }
 }
 
 static void virgl_cmd_context_destroy(VirtIOGPU *g,
@@ -119,6 +198,18 @@ static void virgl_cmd_context_destroy(VirtIOGPU *g,
     trace_virtio_gpu_cmd_ctx_destroy(cd.hdr.ctx_id);
 
     virgl_renderer_context_destroy(cd.hdr.ctx_id);
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUVirglCtx *ctx, *tmp;
+    QTAILQ_FOREACH_SAFE(ctx, &gl->virgl_ctxlist, next, tmp) {
+        if (ctx->ctx_id == cd.hdr.ctx_id) {
+            QTAILQ_REMOVE(&gl->virgl_ctxlist, ctx, next);
+            g_free(ctx);
+            break;
+        }
+    }
+    if (gl->virgl_ctx_count > 0) {
+        gl->virgl_ctx_count--;
+    }
 }
 
 static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
@@ -302,6 +393,7 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
 {
     struct virtio_gpu_resource_attach_backing att_rb;
     struct iovec *res_iovs;
+    uint64_t *addrs = NULL;
     uint32_t res_niov;
     int ret;
 
@@ -309,7 +401,7 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
     trace_virtio_gpu_cmd_res_back_attach(att_rb.resource_id);
 
     ret = virtio_gpu_create_mapping_iov(g, att_rb.nr_entries, sizeof(att_rb),
-                                        cmd, NULL, &res_iovs, &res_niov);
+                                        cmd, &addrs, &res_iovs, &res_niov);
     if (ret != 0) {
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
@@ -318,8 +410,24 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
     ret = virgl_renderer_resource_attach_iov(att_rb.resource_id,
                                              res_iovs, res_niov);
 
-    if (ret != 0)
+    if (ret != 0) {
+        g_free(addrs);
         virtio_gpu_cleanup_mapping_iov(g, res_iovs, res_niov);
+        return;
+    }
+
+    VirtIOGPUVirglRes *res = virgl_find_res(VIRTIO_GPU_GL(g), att_rb.resource_id);
+    if (res) {
+        virgl_free_res_iov(res);
+        res->iov_cnt = res_niov;
+        res->addrs = addrs;
+        res->lens = g_new(uint32_t, res_niov);
+        for (uint32_t i = 0; i < res_niov; i++) {
+            res->lens[i] = res_iovs[i].iov_len;
+        }
+    } else {
+        g_free(addrs);
+    }
 }
 
 static void virgl_resource_detach_backing(VirtIOGPU *g,
@@ -331,6 +439,11 @@ static void virgl_resource_detach_backing(VirtIOGPU *g,
 
     VIRTIO_GPU_FILL_CMD(detach_rb);
     trace_virtio_gpu_cmd_res_back_detach(detach_rb.resource_id);
+
+    VirtIOGPUVirglRes *res = virgl_find_res(VIRTIO_GPU_GL(g), detach_rb.resource_id);
+    if (res) {
+        virgl_free_res_iov(res);
+    }
 
     virgl_renderer_resource_detach_iov(detach_rb.resource_id,
                                        &res_iovs,
@@ -489,21 +602,26 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
     }
 
     if (cmd->finished) {
-        return;
+        goto out_unbind;
     }
     if (cmd->error) {
         fprintf(stderr, "%s: ctrl 0x%x, error 0x%x\n", __func__,
                 cmd->cmd_hdr.type, cmd->error);
         virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error);
-        return;
+        goto out_unbind;
     }
     if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
         virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-        return;
+        goto out_unbind;
     }
 
     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
     virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
+
+out_unbind:
+    if (g->parent_obj.scanout[0].con) {
+        dpy_gl_ctx_make_current(g->parent_obj.scanout[0].con, NULL);
+    }
 }
 
 static void virgl_write_fence(void *opaque, uint32_t fence)
@@ -597,6 +715,9 @@ static void virtio_gpu_fence_poll(void *opaque)
 
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
+    if (g->parent_obj.scanout[0].con) {
+        dpy_gl_ctx_make_current(g->parent_obj.scanout[0].con, NULL);
+    }
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
         timer_mod(g->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
     }
@@ -664,4 +785,148 @@ int virtio_gpu_virgl_get_num_capsets(VirtIOGPU *g)
                               &capset2_max_size);
 
     return capset2_max_ver ? 2 : 1;
+}
+
+int virtio_gpu_virgl_save(VirtIOGPU *g, QEMUFile *f)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUVirglRes *res;
+    VirtIOGPUVirglCtx *ctx;
+
+    QTAILQ_FOREACH(ctx, &gl->virgl_ctxlist, next) {
+        error_report("virtio-gpu-virgl: active ctx_id=%u name='%s'",
+                     ctx->ctx_id, ctx->debug_name);
+    }
+
+    if (gl->virgl_ctx_count > 3) {
+        error_report("virtio-gpu-virgl: cannot savevm while %u 3D contexts are active",
+                     gl->virgl_ctx_count);
+        return -EBUSY;
+    }
+
+    qemu_put_byte(f, gl->renderer_inited ? 1 : 0);
+    QTAILQ_FOREACH(ctx, &gl->virgl_ctxlist, next) {
+        qemu_put_be32(f, ctx->ctx_id);
+        qemu_put_be32(f, ctx->nlen);
+        qemu_put_buffer(f, (const uint8_t *)ctx->debug_name, 64);
+    }
+    qemu_put_be32(f, 0);
+
+    QTAILQ_FOREACH(res, &gl->virgl_reslist, next) {
+        qemu_put_be32(f, res->resource_id);
+        qemu_put_be32(f, res->target);
+        qemu_put_be32(f, res->format);
+        qemu_put_be32(f, res->bind);
+        qemu_put_be32(f, res->width);
+        qemu_put_be32(f, res->height);
+        qemu_put_be32(f, res->depth);
+        qemu_put_be32(f, res->array_size);
+        qemu_put_be32(f, res->last_level);
+        qemu_put_be32(f, res->nr_samples);
+        qemu_put_be32(f, res->flags);
+        qemu_put_be32(f, res->iov_cnt);
+        for (uint32_t i = 0; i < res->iov_cnt; i++) {
+            qemu_put_be64(f, res->addrs[i]);
+            qemu_put_be32(f, res->lens[i]);
+        }
+    }
+    qemu_put_be32(f, 0);
+    return 0;
+}
+
+int virtio_gpu_virgl_load(VirtIOGPU *g, QEMUFile *f)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    uint8_t inited = qemu_get_byte(f);
+    uint32_t resource_id;
+
+    virtio_gpu_virgl_clear_resources(g);
+    gl->virgl_ctx_count = 0;
+    gl->renderer_inited = false;
+    gl->virgl_pending_restore = (inited != 0);
+
+    uint32_t ctx_id = qemu_get_be32(f);
+    while (ctx_id != 0) {
+        VirtIOGPUVirglCtx *ctx = g_new0(VirtIOGPUVirglCtx, 1);
+        ctx->ctx_id = ctx_id;
+        ctx->nlen = qemu_get_be32(f);
+        qemu_get_buffer(f, (uint8_t *)ctx->debug_name, 64);
+        ctx->debug_name[63] = '\0';
+        QTAILQ_INSERT_TAIL(&gl->virgl_ctxlist, ctx, next);
+        gl->virgl_ctx_count++;
+        ctx_id = qemu_get_be32(f);
+    }
+
+    resource_id = qemu_get_be32(f);
+    while (resource_id != 0) {
+        VirtIOGPUVirglRes *res = g_new0(VirtIOGPUVirglRes, 1);
+
+        res->resource_id = resource_id;
+        res->target = qemu_get_be32(f);
+        res->format = qemu_get_be32(f);
+        res->bind = qemu_get_be32(f);
+        res->width = qemu_get_be32(f);
+        res->height = qemu_get_be32(f);
+        res->depth = qemu_get_be32(f);
+        res->array_size = qemu_get_be32(f);
+        res->last_level = qemu_get_be32(f);
+        res->nr_samples = qemu_get_be32(f);
+        res->flags = qemu_get_be32(f);
+        res->iov_cnt = qemu_get_be32(f);
+
+        if (res->iov_cnt > 0) {
+            res->addrs = g_new(uint64_t, res->iov_cnt);
+            res->lens = g_new(uint32_t, res->iov_cnt);
+            for (uint32_t i = 0; i < res->iov_cnt; i++) {
+                res->addrs[i] = qemu_get_be64(f);
+                res->lens[i] = qemu_get_be32(f);
+            }
+        }
+
+        QTAILQ_INSERT_TAIL(&gl->virgl_reslist, res, next);
+        resource_id = qemu_get_be32(f);
+    }
+    return 0;
+}
+
+void virtio_gpu_virgl_restore_state(VirtIOGPU *g)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    VirtIOGPUVirglCtx *ctx;
+    VirtIOGPUVirglRes *res;
+
+    QTAILQ_FOREACH(ctx, &gl->virgl_ctxlist, next) {
+        virgl_renderer_context_create(ctx->ctx_id, ctx->nlen, ctx->debug_name);
+    }
+
+    QTAILQ_FOREACH(res, &gl->virgl_reslist, next) {
+        struct virgl_renderer_resource_create_args args = {
+            .handle = res->resource_id,
+            .target = res->target,
+            .format = res->format,
+            .bind = res->bind,
+            .width = res->width,
+            .height = res->height,
+            .depth = res->depth,
+            .array_size = res->array_size,
+            .last_level = res->last_level,
+            .nr_samples = res->nr_samples,
+            .flags = res->flags,
+        };
+        virgl_renderer_resource_create(&args, NULL, 0);
+        if (res->iov_cnt > 0) {
+            struct iovec *iov = g_new(struct iovec, res->iov_cnt);
+            for (uint32_t i = 0; i < res->iov_cnt; i++) {
+                hwaddr len = res->lens[i];
+                iov[i].iov_base = dma_memory_map(VIRTIO_DEVICE(g)->dma_as,
+                                                 res->addrs[i], &len,
+                                                 DMA_DIRECTION_TO_DEVICE,
+                                                 MEMTXATTRS_UNSPECIFIED);
+                iov[i].iov_len = len;
+            }
+            if (virgl_renderer_resource_attach_iov(res->resource_id, iov, res->iov_cnt) != 0) {
+                virtio_gpu_cleanup_mapping_iov(g, iov, res->iov_cnt);
+            }
+        }
+    }
 }

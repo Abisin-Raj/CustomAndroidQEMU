@@ -68,6 +68,10 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
     if (!gl->renderer_inited) {
         virtio_gpu_virgl_init(g);
         gl->renderer_inited = true;
+        if (gl->virgl_pending_restore) {
+            gl->virgl_pending_restore = false;
+            virtio_gpu_virgl_restore_state(g);
+        }
     }
     if (gl->renderer_reset) {
         gl->renderer_reset = false;
@@ -102,6 +106,8 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
         virtio_gpu_virgl_reset_scanout(g);
         gl->renderer_reset = true;
     }
+    gl->virgl_ctx_count = 0;
+    virtio_gpu_virgl_clear_resources(g);
 }
 
 static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
@@ -153,16 +159,26 @@ static void virtio_gpu_gl_class_init(ObjectClass *klass, void *data)
     vgc->handle_ctrl = virtio_gpu_gl_handle_ctrl;
     vgc->process_cmd = virtio_gpu_virgl_process_cmd;
     vgc->update_cursor_data = virtio_gpu_gl_update_cursor_data;
+    vgc->save_resources = virtio_gpu_virgl_save;
+    vgc->load_resources = virtio_gpu_virgl_load;
 
     vdc->realize = virtio_gpu_gl_device_realize;
     vdc->reset = virtio_gpu_gl_reset;
     device_class_set_props(dc, virtio_gpu_gl_properties);
 }
 
+static void virtio_gpu_gl_instance_init(Object *obj)
+{
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(obj);
+    QTAILQ_INIT(&gl->virgl_reslist);
+    QTAILQ_INIT(&gl->virgl_ctxlist);
+}
+
 static const TypeInfo virtio_gpu_gl_info = {
     .name = TYPE_VIRTIO_GPU_GL,
     .parent = TYPE_VIRTIO_GPU,
     .instance_size = sizeof(VirtIOGPUGL),
+    .instance_init = virtio_gpu_gl_instance_init,
     .class_init = virtio_gpu_gl_class_init,
 };
 module_obj(TYPE_VIRTIO_GPU_GL);
