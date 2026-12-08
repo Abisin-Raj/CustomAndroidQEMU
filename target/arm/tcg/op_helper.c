@@ -1658,6 +1658,7 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         env->xregs[0] = in_off;
         env->xregs[1] = out_off;
         env->xregs[2] = (uint64_t)(int64_t)zret;
+        env->xregs[3] = (uint64_t)zs->adler;
         env->xregs[8] = 0;
         return;
     }
