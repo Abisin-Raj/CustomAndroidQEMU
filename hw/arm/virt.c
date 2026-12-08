@@ -2437,14 +2437,17 @@ static void machvirt_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(ufs_dev), 0, qdev_get_gpio_in(vms->gic, 200));
     }
 
-    /* Create Qualcomm GENI Serial Engine UART at 0x880000 for earlycon and ttyMSM0 */
+    /* Create Qualcomm GENI Serial Engine UART at 0x880000 and QUPv3 wrapper at 0x8c0000 */
     {
         DeviceState *geni_dev = qdev_new("qcom-geni-serial");
         qdev_prop_set_chr(geni_dev, "chardev", serial_hd(0));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(geni_dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(geni_dev), 0, 0x880000);
-        sysbus_connect_irq(SYS_BUS_DEVICE(geni_dev), 0, qdev_get_gpio_in(vms->gic, 209));
+        sysbus_mmio_map(SYS_BUS_DEVICE(geni_dev), 1, 0x8c0000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(geni_dev), 0, qdev_get_gpio_in(vms->gic, 327));
     }
+    create_unimplemented_device("qcom-tlmm-pinctrl", 0x03000000, 0xdc2000);
+    create_unimplemented_device("qcom-tlmm-spicfg", 0x17c000f0, 0x1000);
 
     /* Create Qualcomm SPMI PMIC Arbiter at 0x0c440000 */
     {

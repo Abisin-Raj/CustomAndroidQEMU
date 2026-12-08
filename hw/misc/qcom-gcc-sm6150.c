@@ -47,12 +47,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomGccSm6150State, QCOM_GCC_SM6150)
 #define PLL_DEFAULT_L_VAL 0x0000001FU /* Multiplier: ~600MHz / 19.2MHz */
 
 /* PLL MODE register offsets within GCC MMIO space */
-#define GPLL0_MODE_OFF  0x00000
-#define GPLL1_MODE_OFF  0x01000
-#define GPLL6_MODE_OFF  0x13000
-#define GPLL8_MODE_OFF  0x1e000
-#define GPLL4_MODE_OFF  0x76000
-#define GPLL7_MODE_OFF  0x27000
+#define GPLL0_MODE_OFF     0x00000
+#define GPLL1_MODE_OFF     0x01000
+#define GPLL6_MODE_OFF     0x13000
+#define GPLL7_MODE_OFF     0x1a000
+#define GPLL8_MODE_OFF     0x1b000
+#define GPLL8_ALT_MODE_OFF 0x1e000
+#define GPLL7_ALT_MODE_OFF 0x27000
+#define GPLL4_MODE_OFF     0x76000
 
 struct QcomGccSm6150State {
     SysBusDevice parent_obj;
@@ -61,20 +63,91 @@ struct QcomGccSm6150State {
     uint8_t regs[GCC_SIZE];
 };
 
-static inline bool is_pll_reg(hwaddr offset)
+static inline bool is_pll_mode_reg(hwaddr offset)
 {
-    return ((offset <= GPLL0_MODE_OFF + 0x30) ||
-            (offset >= GPLL1_MODE_OFF && offset <= GPLL1_MODE_OFF + 0x30) ||
-            (offset >= GPLL6_MODE_OFF && offset <= GPLL6_MODE_OFF + 0x30) ||
-            (offset >= GPLL8_MODE_OFF && offset <= GPLL8_MODE_OFF + 0x30) ||
-            (offset >= GPLL4_MODE_OFF && offset <= GPLL4_MODE_OFF + 0x30) ||
-            (offset >= GPLL7_MODE_OFF && offset <= GPLL7_MODE_OFF + 0x30));
+    return (offset == GPLL0_MODE_OFF ||
+            offset == GPLL1_MODE_OFF ||
+            offset == GPLL6_MODE_OFF ||
+            offset == GPLL7_MODE_OFF ||
+            offset == GPLL8_MODE_OFF ||
+            offset == GPLL8_ALT_MODE_OFF ||
+            offset == GPLL7_ALT_MODE_OFF ||
+            offset == GPLL4_MODE_OFF);
+}
+
+static inline bool is_pll_block_reg(hwaddr offset)
+{
+    return ((offset <= GPLL0_MODE_OFF + 0x44) ||
+            (offset >= GPLL1_MODE_OFF && offset <= GPLL1_MODE_OFF + 0x44) ||
+            (offset >= GPLL6_MODE_OFF && offset <= GPLL6_MODE_OFF + 0x44) ||
+            (offset >= GPLL7_MODE_OFF && offset <= GPLL7_MODE_OFF + 0x44) ||
+            (offset >= GPLL8_MODE_OFF && offset <= GPLL8_MODE_OFF + 0x44) ||
+            (offset >= GPLL8_ALT_MODE_OFF && offset <= GPLL8_ALT_MODE_OFF + 0x44) ||
+            (offset >= GPLL7_ALT_MODE_OFF && offset <= GPLL7_ALT_MODE_OFF + 0x44) ||
+            (offset >= GPLL4_MODE_OFF && offset <= GPLL4_MODE_OFF + 0x44));
 }
 
 static inline bool is_vote_reg(hwaddr offset)
 {
-    /* APCS voting registers for shared clocks and PLLs (0x38000 - 0x38030) */
-    return (offset >= 0x38000 && offset <= 0x38030);
+    /* APCS voting registers for shared clocks and PLLs */
+    return ((offset >= 0x38000 && offset <= 0x38030) ||
+            (offset >= 0x52000 && offset <= 0x52030));
+}
+
+static inline bool is_rcg_cmd(hwaddr offset)
+{
+    switch (offset) {
+    case 0x0601c:
+    case 0x06038:
+    case 0x0f01c:
+    case 0x0f034:
+    case 0x0f060:
+    case 0x12010:
+    case 0x12028:
+    case 0x1400c:
+    case 0x17148:
+    case 0x17278:
+    case 0x173a8:
+    case 0x174d8:
+    case 0x17608:
+    case 0x17738:
+    case 0x18148:
+    case 0x18278:
+    case 0x183a8:
+    case 0x184d8:
+    case 0x18608:
+    case 0x18738:
+    case 0x33010:
+    case 0x48014:
+    case 0x4b008:
+    case 0x64004:
+    case 0x65004:
+    case 0x66004:
+    case 0x6b02c:
+    case 0x6f014:
+    case 0x71154:
+    case 0x77020:
+    case 0x77048:
+    case 0x77060:
+    case 0x7707c:
+    case 0x7a018:
+    case 0x7a030:
+    case 0xa601c:
+    case 0xa6034:
+    case 0xa6060:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool is_rcg_div_reg(hwaddr offset)
+{
+    /* Return CFG_RCGR (+4), M (+8), N (+12), D (+16) verbatim for recalc_rate */
+    return ((offset >= 0x4 && is_rcg_cmd(offset - 0x4)) ||
+            (offset >= 0x8 && is_rcg_cmd(offset - 0x8)) ||
+            (offset >= 0xc && is_rcg_cmd(offset - 0xc)) ||
+            (offset >= 0x10 && is_rcg_cmd(offset - 0x10)));
 }
 
 static inline bool is_ufs_rcg_cmd(hwaddr offset)
@@ -112,18 +185,31 @@ static uint64_t qcom_gcc_sm6150_read(void *opaque, hwaddr offset, unsigned size)
     switch (size) {
     case 4:
         val = *(uint32_t *)(s->regs + offset);
-        if (is_pll_reg(offset)) {
+        if (is_pll_mode_reg(offset)) {
             val |= PLL_MODE_LOCKED;
-        } else if (is_vote_reg(offset)) {
-            /* Voting registers */
-        } else {
+        } else if (is_pll_block_reg(offset) || is_vote_reg(offset) ||
+                   is_rcg_div_reg(offset)) {
+            /* Return PLL L/ALPHA/USER_CTL, vote regs, and RCG CFG/M/N/D verbatim */
+        } else if (is_rcg_cmd(offset)) {
             /*
-             * For all Qualcomm RCG2 and Branch Clock Registers:
+             * RCG2 CMD_RCGR:
              *   Bit  0: UPDATE = 0 (Hardware completed update)
              *   Bit  1: ROOT_EN = 1 (Root clock generator is active)
-             *   Bit 31: ROOT_OFF / CLK_OFF = 0 (Clock is running, not off)
+             *   Bit 31: ROOT_OFF = 0 (Clock is running, not off)
              */
             val = (val | 0x00000002U) & ~0x80000001U;
+        } else if (offset == 0x12004 || offset == 0x12008 ||
+                   offset == 0x1200c || offset == 0x14004 ||
+                   offset == 0x14008) {
+            /* Direct (non-voted) SDCC CBCRs: reflect CLK_OFF (bit 31) from CLK_ENABLE (bit 0) */
+            if (val & 0x1) {
+                val &= ~0x80000000U;
+            } else {
+                val |= 0x80000000U;
+            }
+        } else {
+            /* Voted/shared branch CBCRs (e.g. gcc_cpuss_ahb_clk): keep CLK_OFF = 0 */
+            val &= ~0x80000000U;
         }
         break;
     case 8:
@@ -155,14 +241,18 @@ static void qcom_gcc_sm6150_write(void *opaque, hwaddr offset,
     if (size == 4) {
         uint32_t val = (uint32_t)value;
 
-        if (is_pll_reg(offset)) {
+        if (is_pll_mode_reg(offset)) {
             /* Keep PLL locked and output enabled */
             val |= PLL_MODE_LOCKED;
-        } else if (is_vote_reg(offset)) {
-            /* Voting registers (APCS_*_ENA_VOTE): store exact bitmask */
-        } else {
-            /* Auto-clear UPDATE bit on write and ensure ROOT_OFF / CLK_OFF = 0 */
+        } else if (is_pll_block_reg(offset) || is_vote_reg(offset) ||
+                   is_rcg_div_reg(offset)) {
+            /* Store PLL config, vote masks, and RCG CFG/M/N/D verbatim */
+        } else if (is_rcg_cmd(offset)) {
+            /* Auto-clear UPDATE bit on write and ensure ROOT_OFF = 0 */
             val &= ~0x80000001U;
+        } else {
+            /* Preserve CLK_ENABLE (bit 0) on CBCR writes, clear CLK_OFF */
+            val &= ~0x80000000U;
         }
 
         *(uint32_t *)(s->regs + offset) = val;
@@ -221,7 +311,7 @@ static void qcom_gcc_sm6150_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
 
     /*
-     * Pre-initialize all UFS branch clocks to active / running state (CLK_OFF = 0).
+     * Pre-initialize all UFS branch clocks to enabled/running state (CLK_ENABLE=1, CLK_OFF=0).
      */
     for (size_t i = 0; i < ARRAY_SIZE(ufs_hwcg_cbcr_offsets); i++) {
         uint32_t off = ufs_hwcg_cbcr_offsets[i];
@@ -245,9 +335,11 @@ static void qcom_gcc_sm6150_reset(DeviceState *dev)
     init_pll_state(s->regs, GPLL0_MODE_OFF);
     init_pll_state(s->regs, GPLL1_MODE_OFF);
     init_pll_state(s->regs, GPLL6_MODE_OFF);
-    init_pll_state(s->regs, GPLL8_MODE_OFF);
-    init_pll_state(s->regs, GPLL4_MODE_OFF);
     init_pll_state(s->regs, GPLL7_MODE_OFF);
+    init_pll_state(s->regs, GPLL8_MODE_OFF);
+    init_pll_state(s->regs, GPLL8_ALT_MODE_OFF);
+    init_pll_state(s->regs, GPLL4_MODE_OFF);
+    init_pll_state(s->regs, GPLL7_ALT_MODE_OFF);
 }
 
 static void qcom_gcc_sm6150_realize(DeviceState *dev, Error **errp)

@@ -17,6 +17,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
+#include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -48,6 +49,28 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomKgslState, QCOM_KGSL)
 #define A6XX_CP_PROTECT_STATUS_BYTE  (0x824 * 4)  /* 0x2090 */
 #define A6XX_CP_SQE_STAT_DATA_BYTE   (0x909 * 4)  /* 0x2424 */
 #define A6XX_UCHE_CLIENT_PF_BYTE     (0xe19 * 4)  /* 0x3864 */
+
+/* A6XX CP Ringbuffer Register Indices and Offsets */
+#define A6XX_CP_RB_BASE_IDX          0x800
+#define A6XX_CP_RB_BASE_HI_IDX       0x801
+#define A6XX_CP_RB_CNTL_IDX          0x802
+#define A6XX_CP_RB_RPTR_ADDR_LO_IDX  0x804
+#define A6XX_CP_RB_RPTR_ADDR_HI_IDX  0x805
+#define A6XX_CP_RB_RPTR_IDX          0x806
+#define A6XX_CP_RB_WPTR_IDX          0x807
+
+#define A6XX_CP_RB_WPTR_BYTE         (A6XX_CP_RB_WPTR_IDX * 4)  /* 0x201c */
+
+/* A6XX Interrupt Control Register Indices and Offsets */
+#define A6XX_RBBM_INT_0_STATUS_IDX   0x201
+#define A6XX_RBBM_INT_CLEAR_CMD_IDX  0x037
+#define A6XX_RBBM_INT_0_MASK_IDX     0x038
+
+#define A6XX_RBBM_INT_0_STATUS_BYTE  (A6XX_RBBM_INT_0_STATUS_IDX * 4)  /* 0x0804 */
+#define A6XX_RBBM_INT_CLEAR_CMD_BYTE (A6XX_RBBM_INT_CLEAR_CMD_IDX * 4) /* 0x00dc */
+#define A6XX_RBBM_INT_0_MASK_BYTE    (A6XX_RBBM_INT_0_MASK_IDX * 4)    /* 0x00e0 */
+
+#define A6XX_INT_CP_CACHE_FLUSH_TS_MASK (1U << 20) /* Bit 20: 0x00100000 */
 
 /* Dispatch Mailbox Registers (Offset 0x4000) */
 #define KGSL_REG_MAGIC               0x4000
@@ -291,6 +314,11 @@ struct QcomKgslState {
     uint32_t next_obj_id;
     uint64_t next_gpu_va;
     uint32_t global_timestamp;
+
+    /* Properties */
+    bool retire;
+    bool retire_rptr;
+    bool retire_irq;
 };
 
 /* Forward declaration */
@@ -457,13 +485,13 @@ static uint64_t qcom_kgsl_mmio_read(void *opaque, hwaddr offset, unsigned size)
         break;
 
     /* A6xx GPU status registers */
-    case A6XX_RBBM_STATUS_BYTE:
     case A6XX_RBBM_CLOCK_CNTL_BYTE:
     case A6XX_CP_HW_FAULT_BYTE:
     case A6XX_CP_INT_STATUS_BYTE:
     case A6XX_CP_PROTECT_STATUS_BYTE:
     case A6XX_CP_SQE_STAT_DATA_BYTE:
     case A6XX_UCHE_CLIENT_PF_BYTE:
+    case A6XX_RBBM_STATUS_BYTE:
         val = 0; /* Hardware status registers: 0 indicates idle and healthy */
         break;
     default:
@@ -487,6 +515,338 @@ static uint64_t qcom_kgsl_mmio_read(void *opaque, hwaddr offset, unsigned size)
     return val;
 }
 
+static FILE *qcom_kgsl_open_decoder_log(void)
+{
+    const char *env_path = getenv("KGSL_DECODER_LOG");
+    if (env_path && *env_path) {
+        return fopen(env_path, "a");
+    }
+    FILE *f = fopen("C:\\qemu_work\\phase19_rb_decode.log", "a");
+    if (!f) {
+        f = fopen("phase19_rb_decode.log", "a");
+    }
+    return f;
+}
+
+typedef struct {
+    uint64_t target_gpa;
+    uint32_t timestamp;
+    uint32_t event_type;
+} KgslRetireStage;
+
+static void qcom_kgsl_update_irq(QcomKgslState *s)
+{
+    if (!s->retire_irq) {
+        qemu_set_irq(s->gx_irq, 0);
+        return;
+    }
+
+    uint32_t status = s->regs[A6XX_RBBM_INT_0_STATUS_IDX];
+    uint32_t mask   = s->regs[A6XX_RBBM_INT_0_MASK_IDX];
+    int level = ((status & mask) != 0) ? 1 : 0;
+    qemu_set_irq(s->gx_irq, level);
+}
+
+/*
+ * Phase 4 Diagnostic Ringbuffer Decoder and Command Retirement Engine
+ * - Two-Pass Staged Transaction Semantics (zero partial side effects):
+ *     Pass 1: Decodes PM4 packets between RPTR and WPTR, validates full span and destinations,
+ *             and stages retirement candidates in stack buffer without modifying guest memory.
+ *     Pass 2: Commits staged memstore timestamps, shadow RPTR, hardware RPTR, and level-triggered
+ *             IRQ assertion only when the entire transaction is accepted.
+ * - Property Gates:
+ *     `retire`: commits memstore timestamps.
+ *     `retire-rptr`: advances hardware RPTR and writes shadow RPTR in scratch memory [0xff048000, 0xff049000).
+ *     `retire-irq`: asserts bit 20 (CP_CACHE_FLUSH_TS) on level-triggered s->gx_irq (GIC SPI 220).
+ * - If unsupported packets or malformed data exist, discards staging buffer, holds RPTR, and reports blocker.
+ * - Preserves mailbox and rendering invariants; vmstate_qcom_kgsl remains untouched.
+ */
+static void qcom_kgsl_decode_ringbuffer_diagnostic(QcomKgslState *s, uint32_t new_wptr)
+{
+    static int s_total_logged_packets = 0;
+    static int s_wptr_event_count = 0;
+
+    uint64_t rb_base = ((uint64_t)s->regs[A6XX_CP_RB_BASE_HI_IDX] << 32) |
+                        s->regs[A6XX_CP_RB_BASE_IDX];
+    uint32_t cntl = s->regs[A6XX_CP_RB_CNTL_IDX];
+    uint32_t rptr = s->regs[A6XX_CP_RB_RPTR_IDX];
+
+    /* Calculate ringbuffer size from CNTL register: 2^((cntl & 0x3f) + 1) dwords */
+    uint32_t rb_size_dwords = 2U << (cntl & 0x3f);
+    if (rb_size_dwords < 512 || rb_size_dwords > 0x20000) {
+        rb_size_dwords = 8192; /* Fallback to 32 KB standard size */
+    }
+
+    /* Wrap pointer indices within ringbuffer boundary */
+    rptr %= rb_size_dwords;
+    uint32_t wptr = new_wptr % rb_size_dwords;
+
+    if (rptr == wptr || cpu_physical_memory_is_io(rb_base)) {
+        return;
+    }
+
+    uint32_t avail_dwords = (wptr >= rptr) ? (wptr - rptr) : (rb_size_dwords - rptr + wptr);
+    if (avail_dwords == 0) {
+        return;
+    }
+
+    s_wptr_event_count++;
+    FILE *f = qcom_kgsl_open_decoder_log();
+    bool logging_enabled = (f != NULL && s_total_logged_packets < 1000);
+
+    if (logging_enabled) {
+        fprintf(f, "[%lld ms] [RB_DECODE #%d] rb_base=0x%016" PRIx64 " rptr=%u wptr=%u (avail=%u dwords, rb_sz=%u)\n",
+                (long long)(g_get_monotonic_time() / 1000),
+                s_wptr_event_count, rb_base, rptr, wptr, avail_dwords, rb_size_dwords);
+    }
+
+    /* Pass 1: Staging buffer for atomic transaction semantics (Detail 1) */
+    KgslRetireStage staged[16];
+    uint32_t staged_count = 0;
+
+    uint32_t cur = rptr;
+    uint32_t dwords_processed = 0;
+    uint32_t packet_count = 0;
+    bool span_valid = true;
+    const char *blocker_reason = NULL;
+
+    while (cur != wptr && dwords_processed < avail_dwords && packet_count < 512) {
+        packet_count++;
+        hwaddr pkt_addr = rb_base + cur * 4;
+        uint32_t header = 0;
+        cpu_physical_memory_read(pkt_addr, &header, sizeof(header));
+
+        /* Guard against reading uninitialized or invalid ringbuffer fill */
+        if (header == 0xaaaaaaaa || header == 0 || header == 0xffffffff) {
+            span_valid = false;
+            blocker_reason = "uninitialized / filler dwords encountered in unread span";
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] end-of-stream / filler header: 0x%08x\n",
+                        packet_count, cur, header);
+            }
+            break;
+        }
+
+        uint32_t pkt_type = (header >> 28) & 0xf;
+        uint32_t payload_len = 0;
+        bool is_event_write = false;
+
+        if (pkt_type == 7) {
+            payload_len = header & 0x7fff;
+            uint32_t opcode = (header >> 16) & 0x7f;
+
+            if (opcode == 0) {
+                span_valid = false;
+                blocker_reason = "invalid Type 7 opcode (0)";
+                if (logging_enabled) {
+                    fprintf(f, "  [pkt #%u @ %u] INVALID Type 7 opcode=0 (stopping parse)\n",
+                            packet_count, cur);
+                }
+                break;
+            }
+
+            if (opcode == 70 /* CP_EVENT_WRITE */ && payload_len >= 4) {
+                is_event_write = true;
+            }
+
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] TYPE 7: header=0x%08x opcode=%u len=%u%s\n",
+                        packet_count, cur, header, opcode, payload_len,
+                        is_event_write ? " (CP_EVENT_WRITE)" : "");
+                if (payload_len > 0) {
+                    fprintf(f, "    -> payload (%u dwords):", payload_len);
+                    for (uint32_t pi = 0; pi < payload_len && pi < 16; pi++) {
+                        uint32_t pval = 0;
+                        hwaddr paddr = rb_base + ((cur + 1 + pi) % rb_size_dwords) * 4;
+                        cpu_physical_memory_read(paddr, &pval, sizeof(pval));
+                        fprintf(f, " 0x%08x", pval);
+                    }
+                    if (payload_len > 16) {
+                        fprintf(f, " ...");
+                    }
+                    fprintf(f, "\n");
+                    fflush(f);
+                }
+            }
+        } else if (pkt_type == 4) {
+            payload_len = header & 0x7f;
+            uint32_t reg = (header >> 8) & 0x3ffff;
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] TYPE 4: header=0x%08x reg=0x%05x len=%u\n",
+                        packet_count, cur, header, reg, payload_len);
+            }
+        } else if ((header >> 30) == 3) {
+            payload_len = (header >> 16) & 0x3fff;
+            uint32_t opcode = (header >> 8) & 0xff;
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] TYPE 3: header=0x%08x opcode=%u len=%u\n",
+                        packet_count, cur, header, opcode, payload_len);
+            }
+        } else {
+            span_valid = false;
+            blocker_reason = "unknown packet header type";
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] UNKNOWN HEADER: 0x%08x (stopping parse)\n",
+                        packet_count, cur, header);
+            }
+            break;
+        }
+
+        /* Check that packet fits within available unread span */
+        if (1 + payload_len > (avail_dwords - dwords_processed)) {
+            span_valid = false;
+            blocker_reason = "partial packet span (packet length exceeds remaining dwords)";
+            if (logging_enabled) {
+                fprintf(f, "  [pkt #%u @ %u] MALFORMED: len %u > remaining %u dwords\n",
+                        packet_count, cur, 1 + payload_len, avail_dwords - dwords_processed);
+            }
+            break;
+        }
+
+        if (is_event_write) {
+            uint32_t payload[4];
+            for (uint32_t i = 0; i < 4; i++) {
+                hwaddr waddr = rb_base + ((cur + 1 + i) % rb_size_dwords) * 4;
+                cpu_physical_memory_read(waddr, &payload[i], sizeof(uint32_t));
+            }
+            uint32_t event_type = payload[0];
+            uint64_t target_gpa = ((uint64_t)payload[2] << 32) | payload[1];
+            uint32_t timestamp = payload[3];
+            if (logging_enabled) {
+                fprintf(f, "    -> CP_EVENT_WRITE: event=0x%08x target_gpa=0x%016" PRIx64 " ts=%u\n",
+                        event_type, target_gpa, timestamp);
+            }
+
+            /*
+             * Memstore timestamp retirement validation:
+             * 1. Event selector must have bit 31 set (interrupt/fence completion signal).
+             * 2. Target GPA must lie strictly within confirmed memstore allocation [0xff040000, 0xff048000).
+             * 3. Target GPA must be 4-byte aligned and correspond to a 40-byte slot's eoptimestamp (+8).
+             * 4. Full 4-byte destination must reside in guest RAM before writing.
+             */
+            bool valid_event = (event_type & 0x80000000U) != 0;
+            bool in_memstore = (target_gpa >= 0xff040000ULL && (target_gpa + 4) <= 0xff048000ULL);
+            bool valid_slot  = in_memstore && ((target_gpa & 3) == 0) &&
+                               (((target_gpa - 0xff040000ULL) % 40) == 8);
+            bool is_ram      = valid_slot &&
+                               !cpu_physical_memory_is_io(target_gpa) &&
+                               !cpu_physical_memory_is_io(target_gpa + 3);
+
+            if (valid_event && in_memstore && valid_slot && is_ram) {
+                if (staged_count < 16) {
+                    staged[staged_count].target_gpa = target_gpa;
+                    staged[staged_count].timestamp = timestamp;
+                    staged[staged_count].event_type = event_type;
+                    staged_count++;
+                    if (logging_enabled) {
+                        fprintf(f, "    -> [STAGE] staged ts=%u to GPA 0x%016" PRIx64 " (slot #%u)\n",
+                                timestamp, target_gpa, staged_count - 1);
+                    }
+                } else {
+                    span_valid = false;
+                    blocker_reason = "staging buffer overflow (>16 retirements in batch)";
+                    break;
+                }
+            } else {
+                span_valid = false;
+                blocker_reason = "CP_EVENT_WRITE retirement validation failed";
+                if (logging_enabled) {
+                    fprintf(f, "    -> [RETIRE_REJECT] event=0x%08x (valid=%d) gpa=0x%016" PRIx64 " in_memstore=%d slot=%d ram=%d\n",
+                            event_type, (int)valid_event, target_gpa, (int)in_memstore, (int)valid_slot, (int)is_ram);
+                }
+                break;
+            }
+        }
+
+        s_total_logged_packets++;
+        dwords_processed += 1 + payload_len;
+        cur = (cur + 1 + payload_len) % rb_size_dwords;
+    }
+
+    /* Verify that the full span was consumed to target WPTR */
+    if (span_valid && dwords_processed != avail_dwords) {
+        span_valid = false;
+        blocker_reason = "span length mismatch (dwords_processed != avail_dwords)";
+    }
+
+    /* Validate shadow RPTR destination prior to any commits (Detail 1) */
+    uint64_t shadow_gpa = 0;
+    if (span_valid && s->retire_rptr) {
+        shadow_gpa = ((uint64_t)s->regs[A6XX_CP_RB_RPTR_ADDR_HI_IDX] << 32) |
+                      s->regs[A6XX_CP_RB_RPTR_ADDR_LO_IDX];
+        bool shadow_aligned = ((shadow_gpa & 3) == 0) && (shadow_gpa != 0);
+        bool shadow_in_scratch = (shadow_gpa >= 0xff048000ULL && (shadow_gpa + 4) <= 0xff049000ULL);
+        bool shadow_is_ram = shadow_aligned && shadow_in_scratch &&
+                             !cpu_physical_memory_is_io(shadow_gpa) &&
+                             !cpu_physical_memory_is_io(shadow_gpa + 3);
+
+        if (!shadow_is_ram) {
+            span_valid = false;
+            blocker_reason = "shadow RPTR destination validation failed";
+            if (logging_enabled) {
+                fprintf(f, "    -> [RPTR_HOLD_BLOCKER] shadow address invalid (GPA 0x%016" PRIx64 ", aligned=%d in_scratch=%d ram=%d)\n",
+                        shadow_gpa, (int)shadow_aligned, (int)shadow_in_scratch, (int)shadow_is_ram);
+            }
+        }
+    }
+
+    /* Pass 2: Atomic commit of accepted retirements, RPTR advance, and IRQ assertion */
+    if (span_valid) {
+        /* 1. Commit memstore timestamps if retire is enabled */
+        if (s->retire) {
+            for (uint32_t i = 0; i < staged_count; i++) {
+                uint32_t ts_le = cpu_to_le32(staged[i].timestamp);
+                cpu_physical_memory_write(staged[i].target_gpa, &ts_le, sizeof(ts_le));
+                if (logging_enabled) {
+                    fprintf(f, "    -> [RETIRE_COMMIT] wrote ts=%u to GPA 0x%016" PRIx64 "\n",
+                            staged[i].timestamp, staged[i].target_gpa);
+                }
+            }
+        }
+
+        /* 2. Advance shadow RPTR and hardware RPTR if retire_rptr is enabled */
+        if (s->retire_rptr) {
+            uint32_t rptr_le = cpu_to_le32(wptr);
+            cpu_physical_memory_write(shadow_gpa, &rptr_le, sizeof(rptr_le));
+            s->regs[A6XX_CP_RB_RPTR_IDX] = wptr;
+            if (logging_enabled) {
+                fprintf(f, "    -> [RPTR_ADVANCE] hardware RPTR=%u, shadow RPTR written to GPA 0x%016" PRIx64 " (val=%u)\n",
+                        wptr, shadow_gpa, wptr);
+            }
+
+            /* 3. Phase 4: Signal level-triggered IRQ if retire_irq is enabled (Detail 2) */
+            if (s->retire_irq && staged_count > 0) {
+                bool trigger_irq = false;
+                for (uint32_t i = 0; i < staged_count; i++) {
+                    if (staged[i].event_type & 0x80000000U) {
+                        trigger_irq = true;
+                        break;
+                    }
+                }
+                if (trigger_irq) {
+                    s->regs[A6XX_RBBM_INT_0_STATUS_IDX] |= A6XX_INT_CP_CACHE_FLUSH_TS_MASK;
+                    qcom_kgsl_update_irq(s);
+                    if (logging_enabled) {
+                        fprintf(f, "    -> [IRQ_ASSERT] bit 20 asserted in INT_0_STATUS (status=0x%08x, mask=0x%08x)\n",
+                                s->regs[A6XX_RBBM_INT_0_STATUS_IDX], s->regs[A6XX_RBBM_INT_0_MASK_IDX]);
+                    }
+                }
+            }
+        }
+    } else {
+        /* Abort / Blocker: zero mutations occurred to guest memstore or hardware RPTR */
+        if (logging_enabled) {
+            fprintf(f, "    -> [RETIRE_HOLD_BLOCKER] RPTR held at %u (staged=%u discarded, blocker='%s')\n",
+                    rptr, staged_count, blocker_reason ? blocker_reason : "validation failed");
+        }
+    }
+
+    if (f) {
+        fflush(f);
+        fclose(f);
+    }
+}
+
 static void qcom_kgsl_mmio_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
     QcomKgslState *s = opaque;
@@ -499,9 +859,9 @@ static void qcom_kgsl_mmio_write(void *opaque, hwaddr offset, uint64_t value, un
     static const bool kgsl_debug_mmio = false;
     if (kgsl_debug_mmio) {
         static int write_log_count = 0;
-        if (write_log_count < 100) {
+        if (write_log_count < 500) {
             write_log_count++;
-            FILE *f = fopen("C:\\qemu_work\\phase18_9_kgsl_mmio.log", "a");
+            FILE *f = fopen("C:\\qemu_work\\phase3_mmio.log", "a");
             if (f) {
                 fprintf(f, "[MMIO_WRITE #%d] off=0x%05x val=0x%08" PRIx64 " size=%u\n",
                         write_log_count, (unsigned)offset, value, size);
@@ -527,6 +887,24 @@ static void qcom_kgsl_mmio_write(void *opaque, hwaddr offset, uint64_t value, un
         if (value == 1) {
             s->mb_status = qcom_kgsl_execute_ioctl(s);
         }
+        break;
+    case A6XX_CP_RB_WPTR_BYTE:
+        s->regs[idx] = (uint32_t)value;
+        qcom_kgsl_decode_ringbuffer_diagnostic(s, (uint32_t)value);
+        break;
+    case A6XX_RBBM_INT_CLEAR_CMD_BYTE:
+        /* Write-1-to-clear command: clear acknowledged bits in status register */
+        s->regs[A6XX_RBBM_INT_0_STATUS_IDX] &= ~(uint32_t)value;
+        qcom_kgsl_update_irq(s);
+        break;
+    case A6XX_RBBM_INT_0_MASK_BYTE:
+        s->regs[idx] = (uint32_t)value;
+        qcom_kgsl_update_irq(s);
+        break;
+    case 0x02000: /* A6XX_CP_RB_BASE */
+    case 0x02004: /* A6XX_CP_RB_BASE_HI */
+        s->regs[idx] = (uint32_t)value;
+        s->regs[A6XX_CP_RB_RPTR_IDX] = 0;
         break;
     default:
         s->regs[idx] = (uint32_t)value;
@@ -838,6 +1216,7 @@ static void qcom_kgsl_reset(DeviceState *dev)
     s->mb_status = 0;
 
     qcom_kgsl_update_memstore(s, 0, 0);
+    qcom_kgsl_update_irq(s);
 }
 
 /* VMState for Checkpointing & Snapshotting */
@@ -859,6 +1238,13 @@ static const VMStateDescription vmstate_qcom_kgsl = {
     }
 };
 
+static Property qcom_kgsl_properties[] = {
+    DEFINE_PROP_BOOL("retire", QcomKgslState, retire, false),
+    DEFINE_PROP_BOOL("retire-rptr", QcomKgslState, retire_rptr, false),
+    DEFINE_PROP_BOOL("retire-irq", QcomKgslState, retire_irq, false),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void qcom_kgsl_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -867,6 +1253,7 @@ static void qcom_kgsl_class_init(ObjectClass *klass, void *data)
     dc->reset = qcom_kgsl_reset;
     dc->vmsd = &vmstate_qcom_kgsl;
     dc->desc = "Qualcomm KGSL / Adreno 612 Virtual GPU Device";
+    device_class_set_props(dc, qcom_kgsl_properties);
 }
 
 static const TypeInfo qcom_kgsl_info = {
