@@ -1710,6 +1710,34 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         env->xregs[8] = 0;
         return;
     }
+    case 12: /* crc32(crc=x0, buf=x1, len=x2) -> x0=crc */
+    case 13: /* adler32(adler=x0, buf=x1, len=x2) -> x0=adler */ {
+        uLong val = (uLong)env->xregs[0];
+        uint64_t buf = env->xregs[1];
+        uint64_t len = env->xregs[2];
+        if (buf == 0 || len == 0) {
+            env->xregs[0] = (uint64_t)(op == 12 ? crc32(val, Z_NULL, 0) : adler32(val, Z_NULL, 0));
+            env->xregs[8] = 0;
+            return;
+        }
+        if (!hle_resolve_pages(env, buf, len, MMU_DATA_LOAD, mmu_idx, src_p, &ns)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < len) {
+            uint64_t pos = buf + off;
+            uint32_t pg_off = (uint32_t)(pos & ~TARGET_PAGE_MASK);
+            uInt chunk = (uInt)MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            uint32_t si = (uint32_t)(((pos & TARGET_PAGE_MASK) - (buf & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            val = (op == 12) ? crc32(val, src_p[si] + pg_off, chunk)
+                             : adler32(val, src_p[si] + pg_off, chunk);
+            off += chunk;
+        }
+        env->xregs[0] = (uint64_t)val;
+        env->xregs[8] = 0;
+        return;
+    }
     default:
         env->xregs[8] = 1;
         return;

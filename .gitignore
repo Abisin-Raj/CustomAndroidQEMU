@@ -1,6 +1,7 @@
 /GNUmakefile
 /build/
 /build_o3/
+/build_pgo/
 /.cache/
 /.vscode/
 *.pyc
