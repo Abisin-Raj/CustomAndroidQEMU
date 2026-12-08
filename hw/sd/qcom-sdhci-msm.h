@@ -38,6 +38,9 @@ struct QComSDHCIState {
 
     uint32_t vendor_regs[QCOM_SDHCI_VENDOR_REGS_SIZE / 4];
     uint32_t cmdq_regs[0x100 / 4];
+
+    uint32_t log_level;
+    FILE *log_file;
 };
 
 #endif /* HW_SD_QCOM_SDHCI_MSM_H */

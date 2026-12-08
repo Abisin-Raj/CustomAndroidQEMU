@@ -48,20 +48,26 @@
 #define CORE_TESTBUS_CONFIG_V5            0x32c
 #define CORE_TESTBUS_STATUS_V5            0x358
 
-static void sdhci_log(const char *fmt, ...)
+static void G_GNUC_PRINTF(2, 3) sdhci_log(QComSDHCIState *s, const char *fmt, ...)
 {
-    static FILE *f = NULL;
-    if (!f) {
-        f = fopen("C:\\qemu_work\\sdhci_msm.log", "w");
+    if (!s->log_file) {
+        s->log_file = fopen("C:\\qemu_work\\sdhci_msm.log", "w");
     }
-    if (f) {
+    if (s->log_file) {
         va_list ap;
         va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
+        vfprintf(s->log_file, fmt, ap);
         va_end(ap);
-        fflush(f);
+        fflush(s->log_file);
     }
 }
+
+#define SDHCI_MSM_LOG(s, fmt, ...)                      \
+    do {                                                \
+        if (unlikely((s)->log_level > 0)) {             \
+            sdhci_log((s), fmt, ## __VA_ARGS__);        \
+        }                                               \
+    } while (0)
 
 static uint64_t qcom_sdhci_hc_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -71,8 +77,8 @@ static uint64_t qcom_sdhci_hc_read(void *opaque, hwaddr addr, unsigned size)
     if (addr < 0x100) {
         /* Standard SDHCI register area */
         ret = s->sdhci.io_ops->read(&s->sdhci, addr, size);
-        sdhci_log("[SDHCI_STD] READ  addr=0x%04x size=%d -> 0x%08llx\n",
-                  (uint32_t)addr, size, (unsigned long long)ret);
+        SDHCI_MSM_LOG(s, "[SDHCI_STD] READ  addr=0x%04x size=%d -> 0x%08llx\n",
+                      (uint32_t)addr, size, (unsigned long long)ret);
         return ret;
     }
 
@@ -93,8 +99,8 @@ static uint64_t qcom_sdhci_hc_read(void *opaque, hwaddr addr, unsigned size)
         break;
     }
 
-    sdhci_log("[SDHCI_MSM] READ  addr=0x%04x size=%d -> 0x%08llx\n",
-              (uint32_t)addr, size, (unsigned long long)ret);
+    SDHCI_MSM_LOG(s, "[SDHCI_MSM] READ  addr=0x%04x size=%d -> 0x%08llx\n",
+                  (uint32_t)addr, size, (unsigned long long)ret);
     return ret;
 }
 
@@ -103,8 +109,8 @@ static void qcom_sdhci_hc_write(void *opaque, hwaddr addr, uint64_t val, unsigne
     QComSDHCIState *s = opaque;
 
     if (addr < 0x100) {
-        sdhci_log("[SDHCI_STD] WRITE addr=0x%04x size=%d val=0x%08llx\n",
-                  (uint32_t)addr, size, (unsigned long long)val);
+        SDHCI_MSM_LOG(s, "[SDHCI_STD] WRITE addr=0x%04x size=%d val=0x%08llx\n",
+                      (uint32_t)addr, size, (unsigned long long)val);
         /* Standard SDHCI register area */
         s->sdhci.io_ops->write(&s->sdhci, addr, val, size);
 
@@ -136,8 +142,8 @@ static void qcom_sdhci_hc_write(void *opaque, hwaddr addr, uint64_t val, unsigne
         return;
     }
 
-    sdhci_log("[SDHCI_MSM] WRITE addr=0x%04x size=%d val=0x%08llx\n",
-              (uint32_t)addr, size, (unsigned long long)val);
+    SDHCI_MSM_LOG(s, "[SDHCI_MSM] WRITE addr=0x%04x size=%d val=0x%08llx\n",
+                  (uint32_t)addr, size, (unsigned long long)val);
 
     /* Qualcomm MSM Vendor Registers */
     switch (addr) {
@@ -282,8 +288,6 @@ static void qcom_sdhci_msm_init(Object *obj)
     QComSDHCIState *s = QCOM_SDHCI_MSM(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
-    sdhci_log("=== QEMU Qualcomm SDHCI MSM Initialized ===\n");
-
     /* Initialize inner SDHCI State as a child object */
     object_initialize_child(obj, "generic-sdhci", &s->sdhci, TYPE_SYSBUS_SDHCI);
 
@@ -327,6 +331,18 @@ static void qcom_sdhci_msm_realize(DeviceState *dev, Error **errp)
 
     /* Get child sd-bus pointer */
     s->bus = qdev_get_child_bus(DEVICE(sbd_sdhci), "sd-bus");
+
+    SDHCI_MSM_LOG(s, "=== QEMU Qualcomm SDHCI MSM Initialized ===\n");
+}
+
+static void qcom_sdhci_msm_finalize(Object *obj)
+{
+    QComSDHCIState *s = QCOM_SDHCI_MSM(obj);
+
+    if (s->log_file) {
+        fclose(s->log_file);
+        s->log_file = NULL;
+    }
 }
 
 static void qcom_sdhci_msm_reset(DeviceState *dev)
@@ -350,6 +366,11 @@ static const VMStateDescription vmstate_qcom_sdhci_msm = {
     }
 };
 
+static Property qcom_sdhci_msm_properties[] = {
+    DEFINE_PROP_UINT32("log-level", QComSDHCIState, log_level, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void qcom_sdhci_msm_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -357,6 +378,7 @@ static void qcom_sdhci_msm_class_init(ObjectClass *klass, void *data)
     dc->realize = qcom_sdhci_msm_realize;
     dc->reset = qcom_sdhci_msm_reset;
     dc->vmsd = &vmstate_qcom_sdhci_msm;
+    device_class_set_props(dc, qcom_sdhci_msm_properties);
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
 }
 
@@ -365,6 +387,7 @@ static const TypeInfo qcom_sdhci_msm_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(QComSDHCIState),
     .instance_init = qcom_sdhci_msm_init,
+    .instance_finalize = qcom_sdhci_msm_finalize,
     .class_init = qcom_sdhci_msm_class_init,
 };
 

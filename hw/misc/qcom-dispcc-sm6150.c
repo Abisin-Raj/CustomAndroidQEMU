@@ -40,7 +40,37 @@ struct QcomDispccSm6150State {
     MemoryRegion mmio;
     /* Backing RAM for the full DISPCC register space */
     uint8_t regs[DISPCC_SIZE];
+    uint32_t log_level;
+    FILE *log_file;
 };
+
+static void G_GNUC_PRINTF(2, 3)
+dispcc_log(QcomDispccSm6150State *s, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!s->log_file) {
+        s->log_file = fopen("c:/qemu_work/dispcc_trace.log", "a");
+    }
+    if (s->log_file) {
+        va_start(ap, fmt);
+        vfprintf(s->log_file, fmt, ap);
+        va_end(ap);
+        fflush(s->log_file);
+    }
+    if (s->log_level >= 2) {
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+    }
+}
+
+#define DISPCC_LOG(s, fmt, ...)                         \
+    do {                                                \
+        if (unlikely((s)->log_level > 0)) {             \
+            dispcc_log((s), fmt, ## __VA_ARGS__);       \
+        }                                               \
+    } while (0)
 
 static inline bool is_pll0_reg(hwaddr offset)
 {
@@ -148,15 +178,10 @@ static uint64_t qcom_dispcc_sm6150_read(void *opaque, hwaddr offset, unsigned si
         break;
     }
 
-    if ((offset >= 0x20c0 && offset <= 0x20c4) || offset == 0x2024 || offset == 0x2028) {
-        FILE *f = fopen("c:/qemu_work/dispcc_trace.log", "a");
-        if (f) {
-            fprintf(f, "[DISPCC MMIO] READ  offset=0x%04llx size=%u val=0x%08llx\n",
-                    (unsigned long long)offset, size, (unsigned long long)val);
-            fclose(f);
-        }
-        fprintf(stderr, "[DISPCC MMIO] READ  offset=0x%04llx size=%u val=0x%08llx\n",
-                (unsigned long long)offset, size, (unsigned long long)val);
+    if (unlikely(s->log_level > 0) &&
+        ((offset >= 0x20c0 && offset <= 0x20c4) || offset == 0x2024 || offset == 0x2028)) {
+        DISPCC_LOG(s, "[DISPCC MMIO] READ  offset=0x%04llx size=%u val=0x%08llx\n",
+                   (unsigned long long)offset, size, (unsigned long long)val);
     }
 
     return val;
@@ -198,16 +223,11 @@ static void qcom_dispcc_sm6150_write(void *opaque, hwaddr offset,
             }
         }
 
-        if ((offset >= 0x20c0 && offset <= 0x20c4) || offset == 0x2024 || offset == 0x2028) {
+        if (unlikely(s->log_level > 0) &&
+            ((offset >= 0x20c0 && offset <= 0x20c4) || offset == 0x2024 || offset == 0x2028)) {
             uint32_t old_reg = *(uint32_t *)(s->regs + offset);
-            FILE *f = fopen("c:/qemu_work/dispcc_trace.log", "a");
-            if (f) {
-                fprintf(f, "[DISPCC MMIO] WRITE offset=0x%04llx size=%u old=0x%08x input=0x%08llx final=0x%08x\n",
-                        (unsigned long long)offset, size, old_reg, (unsigned long long)value, val);
-                fclose(f);
-            }
-            fprintf(stderr, "[DISPCC MMIO] WRITE offset=0x%04llx size=%u old=0x%08x input=0x%08llx final=0x%08x\n",
-                    (unsigned long long)offset, size, old_reg, (unsigned long long)value, val);
+            DISPCC_LOG(s, "[DISPCC MMIO] WRITE offset=0x%04llx size=%u old=0x%08x input=0x%08llx final=0x%08x\n",
+                       (unsigned long long)offset, size, old_reg, (unsigned long long)value, val);
         }
 
         /*
@@ -270,7 +290,26 @@ static void qcom_dispcc_sm6150_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->mmio, OBJECT(s), &qcom_dispcc_sm6150_ops, s,
                           "qcom-dispcc-sm6150", DISPCC_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
+
+    if (unlikely(s->log_level > 0) && !s->log_file) {
+        s->log_file = fopen("c:/qemu_work/dispcc_trace.log", "a");
+    }
 }
+
+static void qcom_dispcc_sm6150_finalize(Object *obj)
+{
+    QcomDispccSm6150State *s = QCOM_DISPCC_SM6150(obj);
+
+    if (s->log_file) {
+        fclose(s->log_file);
+        s->log_file = NULL;
+    }
+}
+
+static Property qcom_dispcc_sm6150_properties[] = {
+    DEFINE_PROP_UINT32("log-level", QcomDispccSm6150State, log_level, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
 
 static void qcom_dispcc_sm6150_class_init(ObjectClass *klass, void *data)
 {
@@ -279,12 +318,14 @@ static void qcom_dispcc_sm6150_class_init(ObjectClass *klass, void *data)
     dc->realize = qcom_dispcc_sm6150_realize;
     dc->reset = qcom_dispcc_sm6150_reset;
     dc->desc = "Qualcomm SM6150 DISPCC Clock Controller";
+    device_class_set_props(dc, qcom_dispcc_sm6150_properties);
 }
 
 static const TypeInfo qcom_dispcc_sm6150_info = {
     .name = TYPE_QCOM_DISPCC_SM6150,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(QcomDispccSm6150State),
+    .instance_finalize = qcom_dispcc_sm6150_finalize,
     .class_init = qcom_dispcc_sm6150_class_init,
 };
 
