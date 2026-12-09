@@ -2476,6 +2476,39 @@ void sd_write_byte(SDState *sd, uint8_t value)
     }
 }
 
+static void sd_cmd18_advance(SDState *sd, uint32_t io_len, uint32_t bytes)
+{
+    sd->data_offset += bytes;
+    if (sd->data_offset >= io_len) {
+        sd->data_start += io_len;
+        sd->data_offset = 0;
+        if (sd->multi_blk_cnt && --sd->multi_blk_cnt == 0) {
+            sd->state = sd_transfer_state;
+        }
+    }
+}
+
+size_t sd_read_cmd18_buffer(SDState *sd, uint8_t *buf, size_t length)
+{
+    if (sd->current_cmd != 18 || sd->state != sd_sendingdata_state ||
+        !sd->data_offset || !sd->blk || !sd->enable ||
+        !blk_is_inserted(sd->blk) ||
+        (sd->card_status & (ADDRESS_ERROR | WP_VIOLATION)) ||
+        trace_event_get_state_backends(TRACE_SDCARD_READ_DATA)) {
+        return 0;
+    }
+
+    uint32_t io_len = sd_blk_len(sd);
+    if (io_len > sizeof(sd->data) || sd->data_offset >= io_len) {
+        return 0;
+    }
+
+    size_t copied = MIN(length, io_len - sd->data_offset);
+    memcpy(buf, sd->data + sd->data_offset, copied);
+    sd_cmd18_advance(sd, io_len, copied);
+    return copied;
+}
+
 uint8_t sd_read_byte(SDState *sd)
 {
     /* TODO: Append CRCs */
@@ -2524,20 +2557,8 @@ uint8_t sd_read_byte(SDState *sd)
             }
             sd_blk_read(sd, sd->data_start, io_len);
         }
-        ret = sd->data[sd->data_offset ++];
-
-        if (sd->data_offset >= io_len) {
-            sd->data_start += io_len;
-            sd->data_offset = 0;
-
-            if (sd->multi_blk_cnt != 0) {
-                if (--sd->multi_blk_cnt == 0) {
-                    /* Stop! */
-                    sd->state = sd_transfer_state;
-                    break;
-                }
-            }
-        }
+        ret = sd->data[sd->data_offset];
+        sd_cmd18_advance(sd, io_len, 1);
         break;
 
     default:

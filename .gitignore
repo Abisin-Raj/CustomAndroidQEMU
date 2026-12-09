@@ -46,3 +46,4 @@ Thumbs.db
 __pycache__/
 *.pyo
 bionic_packed_relocs.txt
+tests/qtest/cmd18-adma-test.py

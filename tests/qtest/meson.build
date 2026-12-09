@@ -385,6 +385,26 @@ foreach dir : target_dirs
 
   qtest_env.set('PYTHON', python.full_path())
 
+  if target_base == 'aarch64' and have_tools and config_all_devices.has_key('CONFIG_ARM_VIRT')
+    cmd18_cases = {'emmc': ['normal', 'fault', 'medium', 'snapshot']}
+    if config_all_devices.has_key('CONFIG_ZYNQ')
+      cmd18_cases += {'sd': ['normal', 'medium']}
+    endif
+    if 'log' in get_option('trace_backends')
+      cmd18_cases += {'emmc': cmd18_cases['emmc'] + ['trace']}
+    endif
+    foreach card, modes : cmd18_cases
+      foreach mode : modes
+        test('qtest-aarch64/cmd18-adma-@0@-@1@'.format(card, mode),
+             python,
+             args: [files('cmd18-adma-test.py'), '--qemu', qtest_emulator.full_path(),
+                    '--qemu-img', qemu_img.full_path(), '--card', card, '--mode', mode],
+             depends: [test_deps, qtest_emulator, emulator_modules],
+             suite: ['qtest', 'qtest-aarch64'])
+      endforeach
+    endforeach
+  endif
+
   foreach test : target_qtests
     # Executables are shared across targets, declare them only the first time we
     # encounter them

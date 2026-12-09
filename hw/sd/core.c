@@ -20,8 +20,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 #include "hw/qdev-core.h"
 #include "hw/sd/sd.h"
+#include "hw/sd/sdcard_legacy.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "sdmmc-internal.h"
@@ -154,9 +156,20 @@ void sdbus_read_data(SDBus *sdbus, void *buf, size_t length)
     if (card) {
         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
 
-        for (size_t i = 0; i < length; i++) {
-            data[i] = sc->read_byte(card);
-            trace_sdbus_read(sdbus_name(sdbus), data[i]);
+        bool bulk = sc->read_byte == sd_read_byte && bql_locked();
+
+        for (size_t i = 0; i < length; ) {
+            size_t copied = 0;
+            if (bulk && !trace_event_get_state_backends(TRACE_SDBUS_READ)) {
+                copied = sd_read_cmd18_buffer(card, data + i, length - i);
+            }
+            if (copied) {
+                i += copied;
+            } else {
+                data[i] = sc->read_byte(card);
+                trace_sdbus_read(sdbus_name(sdbus), data[i]);
+                i++;
+            }
         }
     }
 }

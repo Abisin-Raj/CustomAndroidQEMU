@@ -14,6 +14,9 @@
 #define TYPE_SDMMC_COMMON "sdmmc-common"
 DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SDMMC_COMMON, TYPE_SDMMC_COMMON)
 
+/* Consume part of an already-filled CMD18 block, or return zero to fall back. */
+size_t sd_read_cmd18_buffer(SDState *sd, uint8_t *buf, size_t length);
+
 /*
  * EXT_CSD Modes segment
  *
