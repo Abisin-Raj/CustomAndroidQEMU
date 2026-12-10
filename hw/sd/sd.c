@@ -147,6 +147,8 @@ struct SDState {
     int32_t state;    /* current card state, one of SDCardStates */
     uint32_t vhs;
     bool wp_switch;
+    bool force_wp_switch;
+    bool diagnostic;
     unsigned long *wp_group_bmap;
     int32_t wp_group_bits;
     uint64_t size;
@@ -850,7 +852,8 @@ static void sd_reset(DeviceState *dev)
     sd_set_sdstatus(sd);
 
     g_free(sd->wp_group_bmap);
-    sd->wp_switch = sd->blk ? !blk_is_writable(sd->blk) : false;
+    sd->wp_switch = sd->force_wp_switch ||
+                    (sd->blk ? !blk_is_writable(sd->blk) : false);
     sd->wp_group_bits = sect;
     sd->wp_group_bmap = bitmap_new(sd->wp_group_bits);
     memset(sd->function_group, 0, sizeof(sd->function_group));
@@ -1041,16 +1044,37 @@ void sd_set_cb(SDState *sd, qemu_irq readonly, qemu_irq insert)
 
 static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
+    int ret;
     trace_sdcard_read_block(addr, len);
     addr += sd_bootpart_offset(sd);
-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+    ret = !sd->blk ? -ENOMEDIUM : blk_pread(sd->blk, addr, len, sd->data, 0);
+    if (ret < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
+    }
+    if (sd->diagnostic && (sd->current_cmd == 17 || sd->current_cmd == 18) &&
+        addr < 4096) {
+        fprintf(stderr, "[SD2-CARD] block-read CMD%u state=%s addr=0x%" PRIx64 " len=%u result=%d readonly=%u data=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                sd->current_cmd, sd_state_name(sd->state), addr, len, ret, sd->wp_switch,
+                sd->data[0], sd->data[1], sd->data[2], sd->data[3], sd->data[4], sd->data[5], sd->data[6], sd->data[7],
+                sd->data[8], sd->data[9], sd->data[10], sd->data[11], sd->data[12], sd->data[13], sd->data[14], sd->data[15]);
+        if (addr == 0 && len >= 512) {
+            fprintf(stderr, "[SD2-CARD] sector0 bytes440-455=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x signature=%02x%02x\n",
+                    sd->data[440], sd->data[441], sd->data[442], sd->data[443],
+                    sd->data[444], sd->data[445], sd->data[446], sd->data[447],
+                    sd->data[448], sd->data[449], sd->data[450], sd->data[451],
+                    sd->data[452], sd->data[453], sd->data[454], sd->data[455],
+                    sd->data[510], sd->data[511]);
+        }
     }
 }
 
 static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
+    if (sd->wp_switch) {
+        sd->card_status |= WP_VIOLATION;
+        return;
+    }
     addr += sd_bootpart_offset(sd);
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
@@ -2196,6 +2220,7 @@ static bool cmd_valid_while_locked(SDState *sd, unsigned cmd)
 int sd_do_command(SDState *sd, SDRequest *req,
                   uint8_t *response) {
     int last_state;
+    enum SDCardStates state_before = sd->state;
     sd_rsp_type_t rtype;
     int rsplen;
 
@@ -2318,6 +2343,11 @@ send_response:
 #endif
 
     sd->current_cmd = rtype == sd_illegal ? 0 : req->cmd;
+    if (sd->diagnostic && (req->cmd == 12 || req->cmd == 17 || req->cmd == 18 || req->cmd == 23)) {
+        fprintf(stderr, "[SD2-CARD] CMD%u arg=0x%08x state=%s->%s response=%s len=%d status=0x%08x data_start=0x%" PRIx64 " data_offset=%u multi_count=%u readonly=%u\n",
+                req->cmd, req->arg, sd_state_name(state_before), sd_state_name(sd->state),
+                sd_response_name(rtype), rsplen, sd->card_status, sd->data_start, sd->data_offset, sd->multi_blk_cnt, sd->wp_switch);
+    }
 
     return rsplen;
 }
@@ -2483,6 +2513,9 @@ static void sd_cmd18_advance(SDState *sd, uint32_t io_len, uint32_t bytes)
         sd->data_start += io_len;
         sd->data_offset = 0;
         if (sd->multi_blk_cnt && --sd->multi_blk_cnt == 0) {
+            if (sd->diagnostic) {
+                fprintf(stderr, "[SD2-CARD] CMD18 count exhausted state=%s data_start=0x%" PRIx64 "\n", sd_state_name(sd->state), sd->data_start);
+            }
             sd->state = sd_transfer_state;
         }
     }
@@ -2825,6 +2858,8 @@ static Property sdmmc_common_properties[] = {
 static Property sd_properties[] = {
     DEFINE_PROP_UINT8("spec_version", SDState,
                       spec_version, SD_PHY_SPECv3_01_VERS),
+    DEFINE_PROP_BOOL("write-protect", SDState, force_wp_switch, false),
+    DEFINE_PROP_BOOL("diagnostic", SDState, diagnostic, false),
     DEFINE_PROP_END_OF_LIST()
 };
 

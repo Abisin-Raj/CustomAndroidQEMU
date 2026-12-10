@@ -41,6 +41,8 @@ struct QComSDHCIState {
 
     uint32_t log_level;
     FILE *log_file;
+    bool auto_cmd12_on_count;
+    bool diagnostic;
 };
 
 #endif /* HW_SD_QCOM_SDHCI_MSM_H */

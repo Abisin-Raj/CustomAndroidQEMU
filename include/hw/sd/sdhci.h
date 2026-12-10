@@ -100,11 +100,15 @@ struct SDHCIState {
     uint8_t sd_spec_version;
     uint8_t uhs_mode;
     uint8_t vendor;        /* For vendor specific functionality */
+    bool diagnostic;
+    bool diagnostic_irq_level;
 };
 typedef struct SDHCIState SDHCIState;
 
 #define SDHCI_VENDOR_NONE       0
 #define SDHCI_VENDOR_IMX        1
+/* Internal QCOM host policy bit, ignored by the vendor register switch. */
+#define SDHCI_VENDOR_NO_AUTO_CMD12_COUNT 0x80
 
 /*
  * Controller does not provide transfer-complete interrupt when not
