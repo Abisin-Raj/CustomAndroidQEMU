@@ -2480,6 +2480,38 @@ static void machvirt_init(MachineState *machine)
         }
     }
 
+    /*
+     * Create the separate SM6150 removable SD slot described by the guest
+     * device tree at 0x8804000. Keep this independent of the eMMC controller
+     * above: IF_SD index 0 remains the existing eMMC card, while IF_SD index
+     * 1 is an optional removable SD card.
+     */
+    {
+        DeviceState *sdhci_dev = qdev_new("qcom-sdhci-msm");
+        qdev_prop_set_bit(sdhci_dev, "diagnostic", true);
+        qdev_prop_set_bit(sdhci_dev, "auto-cmd12-on-count", false);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci_dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(sdhci_dev), 0, 0x8804000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(sdhci_dev), 0,
+                           qdev_get_gpio_in(vms->gic, 204));
+        sysbus_connect_irq(SYS_BUS_DEVICE(sdhci_dev), 1,
+                           qdev_get_gpio_in(vms->gic, 222));
+
+        DriveInfo *dinfo = drive_get(IF_SD, 0, 1);
+        if (dinfo) {
+            DeviceState *card = qdev_new(TYPE_SD_CARD);
+            qdev_prop_set_bit(card, "diagnostic", true);
+            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
+            /* The removable slot is backed by a writable, offline-owned
+             * image. Let the SD protocol expose CMD24/CMD25 writes; the host
+             * must not touch the image while QEMU owns it. */
+            qdev_realize_and_unref(card,
+                                   QCOM_SDHCI_MSM(sdhci_dev)->bus,
+                                   &error_fatal);
+        }
+    }
+
     /* Create Qualcomm KGSL / Adreno 612 Virtual GPU at 0x05090000 */
     {
         DeviceState *kgsl_dev = qdev_new("qcom-kgsl");

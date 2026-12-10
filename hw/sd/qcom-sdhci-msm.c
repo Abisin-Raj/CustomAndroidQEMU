@@ -316,6 +316,11 @@ static void qcom_sdhci_msm_realize(DeviceState *dev, Error **errp)
     QComSDHCIState *s = QCOM_SDHCI_MSM(dev);
     SysBusDevice *sbd_sdhci = SYS_BUS_DEVICE(&s->sdhci);
 
+    if (!s->auto_cmd12_on_count) {
+        s->sdhci.vendor |= SDHCI_VENDOR_NO_AUTO_CMD12_COUNT;
+    }
+    s->sdhci.diagnostic = s->diagnostic;
+
     /* Configure SDHCI Host Capabilities */
     s->sdhci.sd_spec_version = 3;
     s->sdhci.capareg = 0x0567b4b201e832b2ULL;
@@ -368,6 +373,9 @@ static const VMStateDescription vmstate_qcom_sdhci_msm = {
 
 static Property qcom_sdhci_msm_properties[] = {
     DEFINE_PROP_UINT32("log-level", QComSDHCIState, log_level, 0),
+    DEFINE_PROP_BOOL("auto-cmd12-on-count", QComSDHCIState,
+                     auto_cmd12_on_count, true),
+    DEFINE_PROP_BOOL("diagnostic", QComSDHCIState, diagnostic, false),
     DEFINE_PROP_END_OF_LIST(),
 };
 

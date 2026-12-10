@@ -41,6 +41,13 @@
 #include "trace.h"
 #include "qom/object.h"
 
+#define SDHCI_SD2_DIAG(s, fmt, ...) do { \
+    if ((s)->diagnostic) { \
+        fprintf(stderr, "[SD2-HOST] " fmt, ## __VA_ARGS__); \
+        fflush(stderr); \
+    } \
+} while (0)
+
 #define TYPE_SDHCI_BUS "sdhci-bus"
 /* This is reusing the SDBus typedef from SD_BUS */
 DECLARE_INSTANCE_CHECKER(SDBus, SDHCI_BUS,
@@ -223,6 +230,11 @@ static bool sdhci_update_irq(SDHCIState *s)
 {
     bool pending = sdhci_slotint(s);
 
+    if (s->diagnostic_irq_level != pending) {
+        SDHCI_SD2_DIAG(s, "IRQ level=%u norint=0x%04x errint=0x%04x nor_enable=0x%04x err_enable=0x%04x\n",
+                       pending, s->norintsts, s->errintsts, s->norintsigen, s->errintsigen);
+        s->diagnostic_irq_level = pending;
+    }
     qemu_set_irq(s->irq, pending);
 
     return pending;
@@ -323,6 +335,7 @@ static void sdhci_data_transfer(void *opaque);
 
 #define BLOCK_SIZE_MASK (4 * KiB - 1)
 
+
 static void sdhci_send_command(SDHCIState *s)
 {
     SDRequest request;
@@ -334,9 +347,15 @@ static void sdhci_send_command(SDHCIState *s)
     s->acmd12errsts = 0;
     request.cmd = s->cmdreg >> 8;
     request.arg = s->argument;
+    SDHCI_SD2_DIAG(s, "CMD%u arg=0x%08x trnmod=0x%04x blksize=%u blkcnt=%u "
+                   "hostctl1=0x%02x sdma=0x%08x adma=0x%016" PRIx64 " prnsts=0x%08x\n",
+                   request.cmd, request.arg, s->trnmod, (unsigned)(s->blksize & BLOCK_SIZE_MASK),
+                   (unsigned)s->blkcnt, s->hostctl1, s->sdmasysad, s->admasysaddr, s->prnsts);
 
     trace_sdhci_send_command(request.cmd, request.arg);
     rlen = sdbus_do_command(&s->sdbus, &request, response);
+    SDHCI_SD2_DIAG(s, "CMD%u response_len=%d response=0x%08x\n", request.cmd,
+                   rlen, rlen >= 4 ? ldl_be_p(response) : 0);
 
     if (s->cmdreg & SDHC_CMD_RESPONSE) {
         if (rlen == 4) {
@@ -382,16 +401,22 @@ static void sdhci_send_command(SDHCIState *s)
 
 static void sdhci_end_transfer(SDHCIState *s)
 {
-    /* Automatically send CMD12 to stop transfer if AutoCMD12 enabled or multi-block count completed */
+    /* Stop counted multi-block transfers only when configured for this host. */
     if (((s->trnmod & SDHC_TRNS_ACMD12) != 0) ||
-        ((s->trnmod & SDHC_TRNS_MULTI) && (s->trnmod & SDHC_TRNS_BLK_CNT_EN))) {
+        (!(s->vendor & SDHCI_VENDOR_NO_AUTO_CMD12_COUNT) &&
+         (s->trnmod & SDHC_TRNS_MULTI) &&
+         (s->trnmod & SDHC_TRNS_BLK_CNT_EN))) {
         SDRequest request;
         uint8_t response[16];
 
         request.cmd = 0x0C;
         request.arg = 0;
+        SDHCI_SD2_DIAG(s, "AUTO-CMD12 begin trnmod=0x%04x blkcnt=%u prnsts=0x%08x\n",
+                       s->trnmod, s->blkcnt, s->prnsts);
         trace_sdhci_end_transfer(request.cmd, request.arg);
-        sdbus_do_command(&s->sdbus, &request, response);
+        int rlen = sdbus_do_command(&s->sdbus, &request, response);
+        SDHCI_SD2_DIAG(s, "AUTO-CMD12 response_len=%d response=0x%08x\n",
+                       rlen, rlen >= 4 ? ldl_be_p(response) : 0);
         /* Auto CMD12 response goes to the upper Response register */
         s->rspreg[3] = ldl_be_p(response);
     }
@@ -762,6 +787,8 @@ static void sdhci_do_adma(SDHCIState *s)
 
         get_adma_description(s, &dscr);
         trace_sdhci_adma_loop(dscr.addr, dscr.length, dscr.attr);
+        SDHCI_SD2_DIAG(s, "ADMA desc table=0x%016" PRIx64 " data=0x%016" PRIx64 " len=%u attr=0x%02x blkcnt=%u\n",
+                       s->admasysaddr, (uint64_t)dscr.addr, dscr.length, dscr.attr, s->blkcnt);
 
         if ((dscr.attr & SDHC_ADMA_ATTR_VALID) == 0) {
             /* Indicate that error occurred in ST_FDS state */
@@ -788,6 +815,13 @@ static void sdhci_do_adma(SDHCIState *s)
                 while (length) {
                     if (s->data_count == 0) {
                         sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
+                        if (s->argument == 0 && s->blkcnt <= 8) {
+                            SDHCI_SD2_DIAG(s, "ADMA card-data block=%u bytes=%u first16=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                            s->blkcnt, block_size, s->fifo_buffer[0], s->fifo_buffer[1], s->fifo_buffer[2], s->fifo_buffer[3],
+                            s->fifo_buffer[4], s->fifo_buffer[5], s->fifo_buffer[6], s->fifo_buffer[7], s->fifo_buffer[8],
+                            s->fifo_buffer[9], s->fifo_buffer[10], s->fifo_buffer[11], s->fifo_buffer[12], s->fifo_buffer[13],
+                            s->fifo_buffer[14], s->fifo_buffer[15]);
+                        }
                     }
                     begin = s->data_count;
                     if ((length + begin) < block_size) {
@@ -801,6 +835,11 @@ static void sdhci_do_adma(SDHCIState *s)
                                            &s->fifo_buffer[begin],
                                            s->data_count - begin,
                                            attrs);
+                    if (s->argument == 0 && s->blkcnt <= 8) {
+                        SDHCI_SD2_DIAG(s, "ADMA dma-write addr=0x%016" PRIx64 " len=%u result=%d first4=%02x%02x%02x%02x\n",
+                            (uint64_t)dscr.addr, s->data_count - begin, res, s->fifo_buffer[begin],
+                            s->fifo_buffer[begin + 1], s->fifo_buffer[begin + 2], s->fifo_buffer[begin + 3]);
+                    }
                     if (res != MEMTX_OK) {
                         break;
                     }
@@ -913,6 +952,9 @@ static void sdhci_do_adma(SDHCIState *s)
 static void sdhci_data_transfer(void *opaque)
 {
     SDHCIState *s = (SDHCIState *)opaque;
+    SDHCI_SD2_DIAG(s, "DATA start dma=%u type=%u trnmod=0x%04x block=%u count=%u sdma=0x%08x adma=0x%016" PRIx64 " ready=%u\n",
+        !!(s->trnmod & SDHC_TRNS_DMA), SDHC_DMA_TYPE(s->hostctl1), s->trnmod,
+        (unsigned)(s->blksize & BLOCK_SIZE_MASK), (unsigned)s->blkcnt, s->sdmasysad, s->admasysaddr, sdbus_data_ready(&s->sdbus));
 
     if (s->trnmod & SDHC_TRNS_DMA) {
         switch (SDHC_DMA_TYPE(s->hostctl1)) {
@@ -1259,6 +1301,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
         }
         break;
     case SDHC_NORINTSTS:
+        SDHCI_SD2_DIAG(s, "IRQ-ACK value=0x%08x before nor=0x%04x err=0x%04x\n", value, s->norintsts, s->errintsts);
         if (s->norintstsen & SDHC_NISEN_CARDINT) {
             value &= ~SDHC_NIS_CARDINT;
         }
@@ -1270,6 +1313,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             s->norintsts &= ~SDHC_NIS_ERR;
         }
         sdhci_update_irq(s);
+        SDHCI_SD2_DIAG(s, "IRQ-ACK after nor=0x%04x err=0x%04x\n", s->norintsts, s->errintsts);
         break;
     case SDHC_NORINTSTSEN:
         MASKED_WRITE(s->norintstsen, mask, value);
