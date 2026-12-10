@@ -2503,7 +2503,9 @@ static void machvirt_init(MachineState *machine)
             qdev_prop_set_bit(card, "diagnostic", true);
             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
                                     &error_fatal);
-            qdev_prop_set_bit(card, "write-protect", true);
+            /* The removable slot is backed by a writable, offline-owned
+             * image. Let the SD protocol expose CMD24/CMD25 writes; the host
+             * must not touch the image while QEMU owns it. */
             qdev_realize_and_unref(card,
                                    QCOM_SDHCI_MSM(sdhci_dev)->bus,
                                    &error_fatal);
