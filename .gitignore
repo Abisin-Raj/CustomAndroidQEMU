@@ -47,3 +47,5 @@ __pycache__/
 *.pyo
 bionic_packed_relocs.txt
 tests/qtest/cmd18-adma-test.py
+scratch/phase83/virtio_gpu_gl.decoded.txt
+scratch/phase83/tmp/manual.txt
