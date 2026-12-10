@@ -51,7 +51,7 @@
 static void G_GNUC_PRINTF(2, 3) sdhci_log(QComSDHCIState *s, const char *fmt, ...)
 {
     if (!s->log_file) {
-        s->log_file = fopen("C:\\qemu_work\\sdhci_msm.log", "w");
+        s->log_file = fopen("Z:\\Projects\\qemu_work\\sdhci_msm.log", "w");
     }
     if (s->log_file) {
         va_list ap;

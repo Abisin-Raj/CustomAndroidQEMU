@@ -35,7 +35,7 @@ static void G_GNUC_PRINTF(1, 2) regdma_log(const char *fmt, ...)
 {
     static FILE *f = NULL;
     if (!f) {
-        f = fopen("C:\\qemu_work\\sde_regdma.log", "a");
+        f = fopen("Z:\\Projects\\qemu_work\\sde_regdma.log", "a");
     }
     if (f) {
         int64_t now_us = g_get_real_time();

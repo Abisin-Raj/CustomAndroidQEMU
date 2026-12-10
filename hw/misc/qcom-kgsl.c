@@ -504,7 +504,7 @@ static uint64_t qcom_kgsl_mmio_read(void *opaque, hwaddr offset, unsigned size)
         static int read_log_count = 0;
         if (read_log_count < 100) {
             read_log_count++;
-            FILE *f = fopen("C:\\qemu_work\\phase18_9_kgsl_mmio.log", "a");
+            FILE *f = fopen("Z:\\Projects\\qemu_work\\phase18_9_kgsl_mmio.log", "a");
             if (f) {
                 fprintf(f, "[MMIO_READ #%d] off=0x%05x val=0x%08" PRIx64 " size=%u\n",
                         read_log_count, (unsigned)offset, val, size);
@@ -521,7 +521,7 @@ static FILE *qcom_kgsl_open_decoder_log(void)
     if (env_path && *env_path) {
         return fopen(env_path, "a");
     }
-    FILE *f = fopen("C:\\qemu_work\\phase19_rb_decode.log", "a");
+    FILE *f = fopen("Z:\\Projects\\qemu_work\\phase19_rb_decode.log", "a");
     if (!f) {
         f = fopen("phase19_rb_decode.log", "a");
     }
@@ -861,7 +861,7 @@ static void qcom_kgsl_mmio_write(void *opaque, hwaddr offset, uint64_t value, un
         static int write_log_count = 0;
         if (write_log_count < 500) {
             write_log_count++;
-            FILE *f = fopen("C:\\qemu_work\\phase3_mmio.log", "a");
+            FILE *f = fopen("Z:\\Projects\\qemu_work\\phase3_mmio.log", "a");
             if (f) {
                 fprintf(f, "[MMIO_WRITE #%d] off=0x%05x val=0x%08" PRIx64 " size=%u\n",
                         write_log_count, (unsigned)offset, value, size);
@@ -948,7 +948,7 @@ static int qcom_kgsl_execute_ioctl(QcomKgslState *s)
     static FILE *flog = NULL;
     static bool log_checked = false;
     if (!log_checked) {
-        flog = fopen("C:\\qemu_work\\phase18_8_kgsl_trace.log", "w");
+        flog = fopen("Z:\\Projects\\qemu_work\\phase18_8_kgsl_trace.log", "w");
         log_checked = true;
     }
 

@@ -92,7 +92,7 @@ static void dsi_ctrl_log(const char *fmt, ...)
 {
     static FILE *f = NULL;
     if (!f) {
-        f = fopen("C:\\qemu_work\\dsi_ctrl.log", "w");
+        f = fopen("Z:\\Projects\\qemu_work\\dsi_ctrl.log", "w");
     }
     if (f) {
         va_list ap;

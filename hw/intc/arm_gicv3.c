@@ -26,7 +26,7 @@ static void G_GNUC_PRINTF(2, 3)
 gicv3_ufs_log(GICv3State *s, const char *fmt, ...)
 {
     if (!s->log_file) {
-        s->log_file = fopen("C:\\qemu_work\\gic_ufs_debug.log", "a");
+        s->log_file = fopen("Z:\\Projects\\qemu_work\\gic_ufs_debug.log", "a");
     }
     if (s->log_file) {
         va_list ap;
@@ -496,7 +496,7 @@ static void arm_gic_realize(DeviceState *dev, Error **errp)
     gicv3_init_cpuif(s);
 
     if (unlikely(s->log_level > 0) && !s->log_file) {
-        s->log_file = fopen("C:\\qemu_work\\gic_ufs_debug.log", "a");
+        s->log_file = fopen("Z:\\Projects\\qemu_work\\gic_ufs_debug.log", "a");
     }
 }
 

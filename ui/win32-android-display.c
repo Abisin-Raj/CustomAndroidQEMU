@@ -91,7 +91,7 @@ static void G_GNUC_PRINTF(1, 2) ad_log(const char *fmt, ...)
 {
     static FILE *f;
     if (!f) {
-        f = fopen("C:\\qemu_work\\phase18_5_win32.log", "a");
+        f = fopen("Z:\\Projects\\qemu_work\\phase18_5_win32.log", "a");
     }
     if (!f) {
         return;

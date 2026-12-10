@@ -26,7 +26,7 @@ static uint32_t ufs_log_level;
 static FILE *ufs_log_file = NULL;
 static void G_GNUC_PRINTF(1, 2) ufs_log_impl(const char *fmt, ...) {
   if (!ufs_log_file) {
-    ufs_log_file = fopen("C:\\qemu_work\\ufs_debug.log", "a");
+    ufs_log_file = fopen("Z:\\Projects\\qemu_work\\ufs_debug.log", "a");
   }
   if (ufs_log_file) {
     va_list ap;
@@ -680,14 +680,14 @@ static HANDLE get_ufs_disk_handle(uint8_t lun) {
   if (lun == 0) {
     if (s_sys_file == INVALID_HANDLE_VALUE) {
       s_sys_file = CreateFileA(
-          "C:\\Users\\ABISIN RAJ\\Desktop\\Projects\\CustomAndroidEmulator\\build\\launcher\\roms\\PixelExperience_violet-13.0-20240127-0711-OFFICIAL\\system.img",
+          "Z:\\Projects\\CustomAndroidEmulator\\build\\launcher\\roms\\PixelExperience_violet-13.0-20240127-0711-OFFICIAL\\system.img",
           GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     return s_sys_file;
   } else if (lun == 1) {
     if (s_vnd_file == INVALID_HANDLE_VALUE) {
       s_vnd_file = CreateFileA(
-          "C:\\Users\\ABISIN RAJ\\Desktop\\Projects\\CustomAndroidEmulator\\build\\launcher\\roms\\PixelExperience_violet-13.0-20240127-0711-OFFICIAL\\vendor.img",
+          "Z:\\Projects\\CustomAndroidEmulator\\build\\launcher\\roms\\PixelExperience_violet-13.0-20240127-0711-OFFICIAL\\vendor.img",
           GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     return s_vnd_file;
@@ -699,14 +699,14 @@ static HANDLE get_ufs_gpt_handle(uint8_t lun) {
   if (lun == 0) {
     if (s_sys_gpt_file == INVALID_HANDLE_VALUE) {
       s_sys_gpt_file = CreateFileA(
-          "C:\\qemu_work\\gpt_system_prefix.bin",
+          "Z:\\Projects\\qemu_work\\gpt_system_prefix.bin",
           GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     return s_sys_gpt_file;
   } else if (lun == 1) {
     if (s_vnd_gpt_file == INVALID_HANDLE_VALUE) {
       s_vnd_gpt_file = CreateFileA(
-          "C:\\qemu_work\\gpt_vendor_prefix.bin",
+          "Z:\\Projects\\qemu_work\\gpt_vendor_prefix.bin",
           GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
     return s_vnd_gpt_file;
@@ -1530,7 +1530,7 @@ static void qcom_ufs_realize(DeviceState *dev, Error **errp) {
   ufs_log_level = s->log_level;
   if (unlikely(s->log_level > 0)) {
     if (!ufs_log_file) {
-      ufs_log_file = fopen("C:\\qemu_work\\ufs_debug.log", "a");
+      ufs_log_file = fopen("Z:\\Projects\\qemu_work\\ufs_debug.log", "a");
     }
     ufs_log("=== QEMU Qualcomm UFS Controller Realized ===\n");
   }

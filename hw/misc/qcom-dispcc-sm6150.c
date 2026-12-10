@@ -50,7 +50,7 @@ dispcc_log(QcomDispccSm6150State *s, const char *fmt, ...)
     va_list ap;
 
     if (!s->log_file) {
-        s->log_file = fopen("c:/qemu_work/dispcc_trace.log", "a");
+        s->log_file = fopen("Z:/Projects/qemu_work/dispcc_trace.log", "a");
     }
     if (s->log_file) {
         va_start(ap, fmt);
@@ -292,7 +292,7 @@ static void qcom_dispcc_sm6150_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
 
     if (unlikely(s->log_level > 0) && !s->log_file) {
-        s->log_file = fopen("c:/qemu_work/dispcc_trace.log", "a");
+        s->log_file = fopen("Z:/Projects/qemu_work/dispcc_trace.log", "a");
     }
 }
 

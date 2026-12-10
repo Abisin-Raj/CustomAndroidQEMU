@@ -64,7 +64,7 @@ static void dsi_phy_log(const char *fmt, ...)
 {
     static FILE *f = NULL;
     if (!f) {
-        f = fopen("C:\\qemu_work\\dsi_phy.log", "w");
+        f = fopen("Z:\\Projects\\qemu_work\\dsi_phy.log", "w");
     }
     if (f) {
         va_list ap;

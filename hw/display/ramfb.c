@@ -155,7 +155,7 @@ void ramfb_diag_update(QemuConsole *con, RAMFBState *s, hwaddr addr,
                        uint32_t width, uint32_t height)
 {
     if (!s->diag_initialized) {
-        FILE *flog = fopen("C:\\qemu_work\\phase18_diag.log", "a");
+        FILE *flog = fopen("Z:\\Projects\\qemu_work\\phase18_diag.log", "a");
         hwaddr stride = width * 4;
         hwaddr total_size = stride * height;
         hwaddr map_size = total_size;
@@ -567,7 +567,7 @@ void ramfb_export_update(QemuConsole *con, RAMFBState *s,
         dpy_gfx_replace_surface(con, ds);
     }
 
-    FILE *flog = fopen("C:\\qemu_work\\phase18_export.log", "a");
+    FILE *flog = fopen("Z:\\Projects\\qemu_work\\phase18_export.log", "a");
     if (flog) {
         int64_t now_us = g_get_real_time();
         uint32_t dec_crc = ramfb_calc_crc32((const uint8_t *)s->export_buf, vis_size);

@@ -52,7 +52,7 @@ static void G_GNUC_PRINTF(1, 2) sde_mdp_log(const char *fmt, ...)
 {
     static FILE *f = NULL;
     if (!f) {
-        f = fopen("C:\\qemu_work\\sde_regdma.log", "a");
+        f = fopen("Z:\\Projects\\qemu_work\\sde_regdma.log", "a");
     }
     if (f) {
         int64_t now_us = g_get_real_time();
@@ -69,7 +69,7 @@ static void qcom_sde_mdp_notify_commit(QcomSdeMdpState *s, const char *trigger_n
 {
     s->commit_count++;
 
-    FILE *f_commit = fopen("C:\\qemu_work\\phase18_commit.log", "a");
+    FILE *f_commit = fopen("Z:\\Projects\\qemu_work\\phase18_commit.log", "a");
     if (f_commit) {
         int64_t now_us = g_get_real_time();
         fprintf(f_commit, "[%lld us] SDE COMMIT #%" PRIu64 " detected via %s (val=0x%08" PRIx64 ")\n",
