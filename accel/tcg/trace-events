@@ -12,3 +12,4 @@ memory_notdirty_set_dirty(uint64_t vaddr) "0x%" PRIx64
 
 # translate-all.c
 translate_block(void *tb, uintptr_t pc, const void *tb_code) "tb:%p, pc:0x%"PRIxPTR", tb_code:%p"
+translate_block_duration(uintptr_t pc, int64_t duration_ns, int gen_code_size, int attempted_insns, int guest_insns) "pc=0x%"PRIxPTR" duration_ns=%"PRId64" code_size=%d attempted_insns=%d guest_insns=%d"

@@ -294,6 +294,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
     int64_t ti;
+    int64_t translate_start;
     void *host_pc;
 
     assert_memory_lock();
@@ -355,7 +356,14 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
  restart_translate:
     trace_translate_block(tb, pc, tb->tc.ptr);
 
+    translate_start = trace_event_get_state_backends(TRACE_TRANSLATE_BLOCK_DURATION)
+                      ? qemu_clock_get_ns(QEMU_CLOCK_HOST) : 0;
     gen_code_size = setjmp_gen_code(env, tb, pc, host_pc, &max_insns, &ti);
+    if (translate_start) {
+        trace_translate_block_duration(pc,
+                                       qemu_clock_get_ns(QEMU_CLOCK_HOST) - translate_start,
+                                       gen_code_size, max_insns, tb->icount);
+    }
     if (unlikely(gen_code_size < 0)) {
         switch (gen_code_size) {
         case -1:
