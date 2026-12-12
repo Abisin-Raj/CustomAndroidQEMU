@@ -1,5 +1,6 @@
 /GNUmakefile
 /build/
+/build_no_logging/
 /build_o3/
 /build_pgo/
 /build_qemu_profiler/
