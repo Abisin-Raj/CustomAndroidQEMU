@@ -138,6 +138,16 @@ bool qcom_scm_handle_call(CPUARMState *env, const uint64_t *param)
 {
     uint32_t svc = (param[0] >> 8) & 0xff;
 
+    /*
+     * qcom_scm_set_warm_boot_addr() expects success in X0 and X1. The
+     * guest retries its early boot sequence when X1 is left at zero.
+     */
+    if (param[0] == 0x42000a01) {
+        fprintf(stderr, "[QE-SCM] SCM v2 warm-boot address registration -> SUCCESS\n");
+        set_return_regs(env, 0, 1, 0, 0);
+        return true;
+    }
+
     switch (svc) {
     case SCM_SVC_INFO:
         if (handle_scm_info(env, param)) {
