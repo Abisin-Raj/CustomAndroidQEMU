@@ -63,6 +63,12 @@ int qemu_madvise(void *addr, size_t len, int advice)
         return -1;
     }
     return 0;
+#elif defined(_WIN32)
+    if (advice == QEMU_MADV_WILLNEED) {
+        return 0;
+    }
+    errno = ENOSYS;
+    return -1;
 #else
     errno = ENOSYS;
     return -1;

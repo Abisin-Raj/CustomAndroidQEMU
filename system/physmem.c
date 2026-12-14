@@ -3708,6 +3708,46 @@ int ram_block_discard_range(RAMBlock *rb, uint64_t start, size_t length)
                              __func__, rb->idstr, start, length, ret);
                 goto err;
             }
+#elif defined(_WIN32)
+            if (rb->fd < 0) {
+                static DWORD (WINAPI *pDiscardVirtualMemory)(PVOID, SIZE_T);
+                static gsize dvm_init_once;
+                if (g_once_init_enter(&dvm_init_once)) {
+                    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+                    if (k32) {
+                        pDiscardVirtualMemory =
+                            (DWORD (WINAPI *)(PVOID, SIZE_T))
+                            GetProcAddress(k32, "DiscardVirtualMemory");
+                    }
+                    g_once_init_leave(&dvm_init_once, 1);
+                }
+                if (pDiscardVirtualMemory) {
+                    DWORD werr = pDiscardVirtualMemory(host_startaddr, length);
+                    if (werr == ERROR_SUCCESS) {
+                        ret = 0;
+                    } else {
+                        ret = -EIO;
+                        error_report("%s: DiscardVirtualMemory failed %s:%" PRIx64
+                                     " +%zx (err=%lu)", __func__, rb->idstr,
+                                     start, length, (unsigned long)werr);
+                        goto err;
+                    }
+                } else if (VirtualAlloc(host_startaddr, length, MEM_RESET,
+                                        PAGE_READWRITE) != NULL) {
+                    ret = 0;
+                } else {
+                    ret = -EIO;
+                    error_report("%s: VirtualAlloc(MEM_RESET) failed %s:%" PRIx64
+                                 " +%zx (err=%lu)", __func__, rb->idstr,
+                                 start, length, (unsigned long)GetLastError());
+                    goto err;
+                }
+            } else {
+                ret = -ENOSYS;
+                error_report("%s: Windows discard unsupported for fd-backed %s:%"
+                             PRIx64 " +%zx", __func__, rb->idstr, start, length);
+                goto err;
+            }
 #else
             ret = -ENOSYS;
             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",

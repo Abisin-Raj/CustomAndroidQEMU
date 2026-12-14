@@ -171,6 +171,10 @@ struct SDState {
     uint32_t data_offset;
     size_t data_size;
     uint8_t data[512];
+    /* Host-only volatile read-ahead cache for multi-block reads (not migrated). */
+    uint8_t *read_cache;
+    uint64_t read_cache_start;
+    uint32_t read_cache_len;
     qemu_irq readonly_cb;
     qemu_irq inserted_cb;
     QEMUTimer *ocr_power_timer;
@@ -821,6 +825,13 @@ static inline uint64_t sd_addr_to_wpnum(uint64_t addr)
     return addr >> (HWBLOCK_SHIFT + SECTOR_SHIFT + WPGROUP_SHIFT);
 }
 
+#define SD_READ_CACHE_SIZE (256 * 1024)
+
+static void sd_read_cache_invalidate(SDState *sd)
+{
+    sd->read_cache_len = 0;
+}
+
 static void sd_reset(DeviceState *dev)
 {
     SDState *sd = SDMMC_COMMON(dev);
@@ -829,6 +840,7 @@ static void sd_reset(DeviceState *dev)
     uint64_t sect;
 
     trace_sdcard_reset();
+    sd_read_cache_invalidate(sd);
     if (sd->blk) {
         blk_get_geometry(sd->blk, &sect);
     } else {
@@ -885,6 +897,7 @@ static void sd_cardchange(void *opaque, bool load, Error **errp)
     bool inserted = sd_get_inserted(sd);
     bool readonly = sd_get_readonly(sd);
 
+    sd_read_cache_invalidate(sd);
     if (inserted) {
         trace_sdcard_inserted(readonly);
         sd_reset(dev);
@@ -957,6 +970,7 @@ static int sd_vmstate_pre_load(void *opaque)
      * is included, this will be replaced by the state restore.
      */
     sd_ocr_powerup(sd);
+    sd_read_cache_invalidate(sd);
 
     return 0;
 }
@@ -1045,9 +1059,67 @@ void sd_set_cb(SDState *sd, qemu_irq readonly, qemu_irq insert)
 static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     int ret;
+    uint32_t bp_off;
+    uint64_t phys_addr;
+
     trace_sdcard_read_block(addr, len);
-    addr += sd_bootpart_offset(sd);
-    ret = !sd->blk ? -ENOMEDIUM : blk_pread(sd->blk, addr, len, sd->data, 0);
+    if (!sd->blk) {
+        fprintf(stderr, "sd_blk_read: read error on host side\n");
+        return;
+    }
+
+    bp_off = sd_bootpart_offset(sd);
+    phys_addr = addr + bp_off;
+    if (sd->read_cache && sd->read_cache_len &&
+        phys_addr >= sd->read_cache_start &&
+        len <= sd->read_cache_len &&
+        (phys_addr - sd->read_cache_start) <= sd->read_cache_len - len) {
+        memcpy(sd->data,
+               sd->read_cache + (phys_addr - sd->read_cache_start),
+               len);
+        ret = 0;
+    } else {
+        ret = -1;
+        if (sd->current_cmd == 18 && len > 0 && len <= sizeof(sd->data)) {
+            uint64_t part_size = sd->size;
+            uint64_t max_bytes;
+            uint64_t want = SD_READ_CACHE_SIZE;
+
+            if (sd->boot_part_size && sd_is_emmc(sd) &&
+                (sd->ext_csd[EXT_CSD_PART_CONFIG] &
+                 EXT_CSD_PART_CONFIG_EN_MASK) &&
+                (sd->ext_csd[EXT_CSD_PART_CONFIG] &
+                 EXT_CSD_PART_CONFIG_ACC_MASK) !=
+                    EXT_CSD_PART_CONFIG_ACC_DEFAULT) {
+                part_size = sd->boot_part_size;
+            }
+            max_bytes = part_size > addr ? part_size - addr : 0;
+            if (sd->multi_blk_cnt > 0) {
+                want = MIN(want, (uint64_t)sd->multi_blk_cnt * len);
+            } else {
+                want = MIN(want, 64 * 1024);
+            }
+            want = MIN(want, max_bytes);
+            want = (want / len) * len;
+            if (want > len) {
+                if (!sd->read_cache) {
+                    sd->read_cache = g_malloc(SD_READ_CACHE_SIZE);
+                }
+                ret = blk_pread(sd->blk, phys_addr, want, sd->read_cache, 0);
+                if (ret >= 0) {
+                    sd->read_cache_start = phys_addr;
+                    sd->read_cache_len = want;
+                    memcpy(sd->data, sd->read_cache, len);
+                } else {
+                    sd->read_cache_len = 0;
+                }
+            }
+        }
+        if (ret < 0) {
+            ret = blk_pread(sd->blk, phys_addr, len, sd->data, 0);
+        }
+    }
+    addr = phys_addr;
     if (ret < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
@@ -1076,6 +1148,7 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
         return;
     }
     addr += sd_bootpart_offset(sd);
+    sd_read_cache_invalidate(sd);
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
@@ -2524,7 +2597,7 @@ static void sd_cmd18_advance(SDState *sd, uint32_t io_len, uint32_t bytes)
 size_t sd_read_cmd18_buffer(SDState *sd, uint8_t *buf, size_t length)
 {
     if (sd->current_cmd != 18 || sd->state != sd_sendingdata_state ||
-        !sd->data_offset || !sd->blk || !sd->enable ||
+        !sd->blk || !sd->enable ||
         !blk_is_inserted(sd->blk) ||
         (sd->card_status & (ADDRESS_ERROR | WP_VIOLATION)) ||
         trace_event_get_state_backends(TRACE_SDCARD_READ_DATA)) {
@@ -2532,8 +2605,15 @@ size_t sd_read_cmd18_buffer(SDState *sd, uint8_t *buf, size_t length)
     }
 
     uint32_t io_len = sd_blk_len(sd);
-    if (io_len > sizeof(sd->data) || sd->data_offset >= io_len) {
+    if (io_len == 0 || io_len > sizeof(sd->data) || sd->data_offset >= io_len) {
         return 0;
+    }
+    if (sd->data_offset == 0) {
+        if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                              sd->data_start, io_len)) {
+            return 0;
+        }
+        sd_blk_read(sd, sd->data_start, io_len);
     }
 
     size_t copied = MIN(length, io_len - sd->data_offset);
@@ -2785,6 +2865,7 @@ static void sd_instance_finalize(Object *obj)
 {
     SDState *sd = SDMMC_COMMON(obj);
 
+    g_free(sd->read_cache);
     timer_free(sd->ocr_power_timer);
 }
 
