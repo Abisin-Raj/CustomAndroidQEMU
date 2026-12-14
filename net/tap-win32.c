@@ -86,6 +86,8 @@
 
 #define TUN_BUFFER_SIZE 1560
 #define TUN_MAX_BUFFER_COUNT 32
+#define TUN_TX_BUFFER_SIZE 2048
+#define TUN_MAX_TX_BUFFER_COUNT 64
 
 /*
  * The data member "buffer" must be the first element in the tun_buffer
@@ -96,6 +98,14 @@ typedef struct tun_buffer_s {
     unsigned long read_size;
     struct tun_buffer_s* next;
 } tun_buffer_t;
+
+typedef struct tun_tx_buffer_s {
+    unsigned char inline_buf[TUN_TX_BUFFER_SIZE];
+    unsigned char *data;
+    unsigned long size;
+    bool heap_alloc;
+    struct tun_tx_buffer_s *next;
+} tun_tx_buffer_t;
 
 typedef struct tap_win32_overlapped {
     HANDLE handle;
@@ -112,6 +122,17 @@ typedef struct tap_win32_overlapped {
     tun_buffer_t* free_list;
     tun_buffer_t* output_queue_front;
     tun_buffer_t* output_queue_back;
+    /* Async TX queue so WriteFile/GetOverlappedResult never block the BQL. */
+    CRITICAL_SECTION tx_cs;
+    HANDLE tx_event;
+    HANDLE tx_thread;
+    QEMUBH *tx_flush_bh;
+    bool tx_stop;
+    bool tx_backpressured;
+    tun_tx_buffer_t tx_buffers[TUN_MAX_TX_BUFFER_COUNT];
+    tun_tx_buffer_t *tx_free_list;
+    tun_tx_buffer_t *tx_queue_front;
+    tun_tx_buffer_t *tx_queue_back;
 } tap_win32_overlapped_t;
 
 static tap_win32_overlapped_t tap_overlapped;
@@ -457,6 +478,27 @@ static void tap_win32_overlapped_init(tap_win32_overlapped_t* const overlapped, 
     overlapped->tap_semaphore = CreateSemaphore(NULL, 0, TUN_MAX_BUFFER_COUNT, NULL);
     if(!overlapped->tap_semaphore)
         fprintf(stderr, "error creating tap_semaphore.\n");
+
+    InitializeCriticalSection(&overlapped->tx_cs);
+    overlapped->tx_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!overlapped->tx_event) {
+        fprintf(stderr, "error creating tx_event.\n");
+    }
+    overlapped->tx_thread = NULL;
+    overlapped->tx_flush_bh = NULL;
+    overlapped->tx_stop = false;
+    overlapped->tx_backpressured = false;
+    overlapped->tx_free_list = NULL;
+    overlapped->tx_queue_front = NULL;
+    overlapped->tx_queue_back = NULL;
+    for (unsigned index = 0; index < TUN_MAX_TX_BUFFER_COUNT; index++) {
+        tun_tx_buffer_t *element = &overlapped->tx_buffers[index];
+        element->data = element->inline_buf;
+        element->size = 0;
+        element->heap_alloc = false;
+        element->next = overlapped->tx_free_list;
+        overlapped->tx_free_list = element;
+    }
 }
 
 static int tap_win32_write(tap_win32_overlapped_t *overlapped,
@@ -510,6 +552,118 @@ static int tap_win32_write(tap_win32_overlapped_t *overlapped,
     }
 
     return write_size;
+}
+
+static DWORD WINAPI tap_win32_tx_thread_entry(LPVOID param)
+{
+    tap_win32_overlapped_t *overlapped = (tap_win32_overlapped_t *)param;
+
+    for (;;) {
+        tun_tx_buffer_t *buf = NULL;
+        bool should_stop = false;
+
+        EnterCriticalSection(&overlapped->tx_cs);
+        buf = overlapped->tx_queue_front;
+        if (buf) {
+            overlapped->tx_queue_front = buf->next;
+            if (!overlapped->tx_queue_front) {
+                overlapped->tx_queue_back = NULL;
+            }
+            buf->next = NULL;
+        } else {
+            should_stop = overlapped->tx_stop;
+        }
+        LeaveCriticalSection(&overlapped->tx_cs);
+
+        if (!buf) {
+            if (should_stop) {
+                break;
+            }
+            WaitForSingleObject(overlapped->tx_event, INFINITE);
+            continue;
+        }
+
+        tap_win32_write(overlapped, buf->data, buf->size);
+
+        QEMUBH *flush_bh = NULL;
+        EnterCriticalSection(&overlapped->tx_cs);
+        if (buf->heap_alloc) {
+            g_free(buf->data);
+        }
+        buf->data = buf->inline_buf;
+        buf->size = 0;
+        buf->heap_alloc = false;
+        buf->next = overlapped->tx_free_list;
+        overlapped->tx_free_list = buf;
+        if (overlapped->tx_backpressured && overlapped->tx_flush_bh &&
+            !overlapped->tx_stop) {
+            overlapped->tx_backpressured = false;
+            flush_bh = overlapped->tx_flush_bh;
+        }
+        LeaveCriticalSection(&overlapped->tx_cs);
+
+        if (flush_bh) {
+            qemu_bh_schedule(flush_bh);
+        }
+    }
+
+    return 0;
+}
+
+static ssize_t tap_win32_enqueue_write(tap_win32_overlapped_t *overlapped,
+                                       const void *buffer, size_t size)
+{
+    if (size == 0) {
+        return 0;
+    }
+    if (size > ULONG_MAX) {
+        return -1;
+    }
+
+    unsigned char *heap_copy = NULL;
+    if (size > TUN_TX_BUFFER_SIZE) {
+        heap_copy = g_malloc(size);
+        memcpy(heap_copy, buffer, size);
+    }
+
+    bool wake_writer = false;
+    EnterCriticalSection(&overlapped->tx_cs);
+    if (overlapped->tx_stop) {
+        LeaveCriticalSection(&overlapped->tx_cs);
+        g_free(heap_copy);
+        return -1;
+    }
+    tun_tx_buffer_t *node = overlapped->tx_free_list;
+    if (!node) {
+        overlapped->tx_backpressured = true;
+        LeaveCriticalSection(&overlapped->tx_cs);
+        g_free(heap_copy);
+        return 0;
+    }
+    overlapped->tx_free_list = node->next;
+    node->next = NULL;
+    node->size = (unsigned long)size;
+    if (heap_copy) {
+        node->data = heap_copy;
+        node->heap_alloc = true;
+    } else {
+        memcpy(node->inline_buf, buffer, size);
+        node->data = node->inline_buf;
+        node->heap_alloc = false;
+    }
+    wake_writer = (overlapped->tx_queue_front == NULL);
+    if (wake_writer) {
+        overlapped->tx_queue_front = overlapped->tx_queue_back = node;
+    } else {
+        overlapped->tx_queue_back->next = node;
+        overlapped->tx_queue_back = node;
+    }
+    LeaveCriticalSection(&overlapped->tx_cs);
+
+    if (wake_writer) {
+        SetEvent(overlapped->tx_event);
+    }
+    return (ssize_t)size;
 }
 
 static DWORD WINAPI tap_win32_thread_entry(LPVOID param)
@@ -654,6 +808,11 @@ static int tap_win32_open(tap_win32_overlapped_t **phandle,
 
     CreateThread(NULL, 0, tap_win32_thread_entry,
                  (LPVOID)&tap_overlapped, 0, &idThread);
+    tap_overlapped.tx_thread = CreateThread(NULL, 0, tap_win32_tx_thread_entry,
+                                            (LPVOID)&tap_overlapped, 0, NULL);
+    if (!tap_overlapped.tx_thread) {
+        fprintf(stderr, "error creating tap tx thread; falling back to synchronous writes.\n");
+    }
     return 0;
 }
 
@@ -664,13 +823,40 @@ static int tap_win32_open(tap_win32_overlapped_t **phandle,
      tap_win32_overlapped_t *handle;
  } TAPState;
 
+static void tap_win32_tx_flush_cb(void *opaque)
+{
+    TAPState *s = opaque;
+    qemu_flush_queued_packets(&s->nc);
+}
+
 static void tap_cleanup(NetClientState *nc)
 {
     TAPState *s = DO_UPCAST(TAPState, nc, nc);
+    QEMUBH *bh = NULL;
+    HANDLE tx_thread = NULL;
 
     qemu_del_wait_object(s->handle->tap_semaphore, NULL, NULL);
 
-    /* FIXME: need to kill thread and close file handle:
+    EnterCriticalSection(&s->handle->tx_cs);
+    s->handle->tx_stop = true;
+    s->handle->tx_backpressured = false;
+    bh = s->handle->tx_flush_bh;
+    s->handle->tx_flush_bh = NULL;
+    tx_thread = s->handle->tx_thread;
+    s->handle->tx_thread = NULL;
+    LeaveCriticalSection(&s->handle->tx_cs);
+
+    if (tx_thread) {
+        SetEvent(s->handle->tx_event);
+        CancelIoEx(s->handle->handle, &s->handle->write_overlapped);
+        WaitForSingleObject(tx_thread, 2000);
+        CloseHandle(tx_thread);
+    }
+    if (bh) {
+        qemu_bh_delete(bh);
+    }
+
+    /* FIXME: need to kill reader thread and close file handle:
        tap_win32_close(s);
     */
 }
@@ -679,6 +865,9 @@ static ssize_t tap_receive(NetClientState *nc, const uint8_t *buf, size_t size)
 {
     TAPState *s = DO_UPCAST(TAPState, nc, nc);
 
+    if (s->handle->tx_thread) {
+        return tap_win32_enqueue_write(s->handle, buf, size);
+    }
     return tap_win32_write(s->handle, buf, size);
 }
 
@@ -691,8 +880,14 @@ static void tap_win32_send(void *opaque)
     uint8_t min_pkt[ETH_ZLEN];
     size_t min_pktsz = sizeof(min_pkt);
 
-    size = tap_win32_read(s->handle, &buf, max_size);
-    if (size > 0) {
+    for (int i = 0; i < TUN_MAX_BUFFER_COUNT; i++) {
+        if (i > 0 && WaitForSingleObject(s->handle->tap_semaphore, 0) != WAIT_OBJECT_0) {
+            break;
+        }
+        size = tap_win32_read(s->handle, &buf, max_size);
+        if (size <= 0) {
+            break;
+        }
         orig_buf = buf;
 
         if (net_peer_needs_padding(&s->nc)) {
@@ -738,6 +933,10 @@ static int tap_win32_init(NetClientState *peer, const char *model,
     qemu_set_info_str(&s->nc, "tap: ifname=%s", ifname);
 
     s->handle = handle;
+
+    EnterCriticalSection(&s->handle->tx_cs);
+    s->handle->tx_flush_bh = qemu_bh_new(tap_win32_tx_flush_cb, s);
+    LeaveCriticalSection(&s->handle->tx_cs);
 
     qemu_add_wait_object(s->handle->tap_semaphore, tap_win32_send, s);
 
