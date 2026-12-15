@@ -41,6 +41,10 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
 
         /* Our AES support requires PSHUFB as well. */
         info |= ((c & bit_AES) && (c & bit_SSSE3) ? CPUINFO_AES : 0);
+#ifdef bit_SHA
+        /* Our SHA-1 helper fast path uses SHA-NI and SSE4.1 pshufd/paddd. */
+        info |= ((b7 & bit_SHA) && (c & bit_SSE4_1) ? CPUINFO_SHA : 0);
+#endif
 
         /* For AVX features, we must check available and usable. */
         if ((c & bit_AVX) && (c & bit_OSXSAVE)) {

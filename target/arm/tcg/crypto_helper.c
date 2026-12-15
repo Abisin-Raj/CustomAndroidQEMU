@@ -17,6 +17,10 @@
 #include "crypto/aes-round.h"
 #include "crypto/sm4.h"
 #include "vec_internal.h"
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+#include "host/cpuinfo.h"
+#include <immintrin.h>
+#endif
 
 union CRYPTO_STATE {
     uint8_t    bytes[16];
@@ -206,6 +210,45 @@ static inline void crypto_sha1_3reg(uint64_t *rd, uint64_t *rn,
     clear_tail_16(rd, desc);
 }
 
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+static __attribute__((target("sha,sse4.1"))) void
+crypto_sha1_3reg_shani(uint64_t *rd, const uint64_t *rn, const uint64_t *rm,
+                       uint32_t desc, int func)
+{
+    static const uint32_t k_vals[3] = {
+        0x5a827999u, 0x6ed9eba1u, 0x8f1bbcdcu
+    };
+    __m128i d = _mm_loadu_si128((const __m128i *)rd);
+    __m128i m = _mm_loadu_si128((const __m128i *)rm);
+    __m128i e = _mm_slli_si128(_mm_cvtsi32_si128((int)(uint32_t)rn[0]), 12);
+    __m128i d_be = _mm_shuffle_epi32(d, 0x1B);
+    __m128i m_be = _mm_sub_epi32(
+        _mm_add_epi32(_mm_shuffle_epi32(m, 0x1B), e),
+        _mm_set1_epi32((int)k_vals[func]));
+    __m128i res;
+
+    if (func == 0) {
+        res = _mm_sha1rnds4_epu32(d_be, m_be, 0);
+    } else if (func == 1) {
+        res = _mm_sha1rnds4_epu32(d_be, m_be, 1);
+    } else {
+        res = _mm_sha1rnds4_epu32(d_be, m_be, 2);
+    }
+    _mm_storeu_si128((__m128i *)rd, _mm_shuffle_epi32(res, 0x1B));
+    clear_tail_16(rd, desc);
+}
+
+static __attribute__((target("sha,sse4.1"))) void
+crypto_sha1su1_shani(uint64_t *rd, const uint64_t *rm, uint32_t desc)
+{
+    __m128i d = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)rd), 0x1B);
+    __m128i m = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)rm), 0x1B);
+    __m128i res = _mm_sha1msg2_epu32(d, m);
+    _mm_storeu_si128((__m128i *)rd, _mm_shuffle_epi32(res, 0x1B));
+    clear_tail_16(rd, desc);
+}
+#endif
+
 static uint32_t do_sha1c(union CRYPTO_STATE *d)
 {
     return cho(CR_ST_WORD(*d, 1), CR_ST_WORD(*d, 2), CR_ST_WORD(*d, 3));
@@ -213,6 +256,12 @@ static uint32_t do_sha1c(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1c)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha1_3reg_shani(vd, vn, vm, desc, 0);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1c);
 }
 
@@ -223,6 +272,12 @@ static uint32_t do_sha1p(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1p)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha1_3reg_shani(vd, vn, vm, desc, 1);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1p);
 }
 
@@ -233,6 +288,12 @@ static uint32_t do_sha1m(union CRYPTO_STATE *d)
 
 void HELPER(crypto_sha1m)(void *vd, void *vn, void *vm, uint32_t desc)
 {
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha1_3reg_shani(vd, vn, vm, desc, 2);
+        return;
+    }
+#endif
     crypto_sha1_3reg(vd, vn, vm, desc, do_sha1m);
 }
 
@@ -253,6 +314,12 @@ void HELPER(crypto_sha1h)(void *vd, void *vm, uint32_t desc)
 
 void HELPER(crypto_sha1su1)(void *vd, void *vm, uint32_t desc)
 {
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha1su1_shani(vd, vm, desc);
+        return;
+    }
+#endif
     uint64_t *rd = vd;
     uint64_t *rm = vm;
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
