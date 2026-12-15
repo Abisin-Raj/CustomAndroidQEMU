@@ -26,6 +26,10 @@
 #include "exec/cpu_ldst.h"
 #include "cpregs.h"
 #include <zlib.h>
+#ifdef CONFIG_VNC_JPEG
+#include <jpeglib.h>
+#include <setjmp.h>
+#endif
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -1261,6 +1265,360 @@ static void hle_z_ensure_init(void)
     }
 }
 
+#ifdef CONFIG_VNC_JPEG
+#define HLE_J_MAGIC 0x484A000000000000ULL
+#define HLE_J_SLOTS 128
+#define HLE_J_MAX_SRC (64u * 1024u * 1024u)
+#define HLE_J_MAX_BATCH 64u
+
+typedef struct {
+    uint32_t scale_num;
+    uint32_t scale_denom;
+    uint32_t out_color_space;
+    uint32_t dct_method;
+    uint32_t do_fancy_upsampling;
+    uint32_t do_block_smoothing;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} HleJpegStartCfg;
+
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmp_buf;
+} HleJpegErrMgr;
+
+typedef struct {
+    bool in_use;
+    QemuMutex lock;
+    struct jpeg_decompress_struct dinfo;
+    HleJpegErrMgr jerr;
+    uint8_t *src_buf;
+    uint8_t *row_buf;
+    size_t row_buf_cap;
+} HleJpegSlot;
+
+static HleJpegSlot hle_j_slots[HLE_J_SLOTS];
+static QemuMutex hle_j_alloc_lock;
+static gsize hle_j_init_once;
+
+static void hle_j_ensure_init(void)
+{
+    if (g_once_init_enter(&hle_j_init_once)) {
+        qemu_mutex_init(&hle_j_alloc_lock);
+        for (int i = 0; i < HLE_J_SLOTS; i++) {
+            qemu_mutex_init(&hle_j_slots[i].lock);
+        }
+        g_once_init_leave(&hle_j_init_once, 1);
+    }
+}
+
+static void hle_j_error_exit(j_common_ptr cinfo)
+{
+    HleJpegErrMgr *err = (HleJpegErrMgr *)cinfo->err;
+    longjmp(err->setjmp_buf, 1);
+}
+
+static void hle_j_emit_message(j_common_ptr cinfo, int msg_level)
+{
+    (void)cinfo;
+    (void)msg_level;
+}
+
+static bool hle_copy_from_guest(CPUARMState *env, uint32_t mmu_idx,
+                                void *host_dst, uint64_t guest_src, uint64_t len)
+{
+    if ((guest_src >> 56) != 0) {
+        return false;
+    }
+    uint64_t off = 0;
+    while (off < len) {
+        uint64_t cur = guest_src + off;
+        uint32_t pg_off = (uint32_t)(cur & ~TARGET_PAGE_MASK);
+        void *h = tlb_vaddr_to_host(env, cur & TARGET_PAGE_MASK, MMU_DATA_LOAD, (int)mmu_idx);
+        if (!h) {
+            return false;
+        }
+        uint64_t chunk = MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+        memcpy((uint8_t *)host_dst + off, (const uint8_t *)h + pg_off, chunk);
+        off += chunk;
+    }
+    return true;
+}
+
+static bool hle_copy_to_guest(CPUARMState *env, uint32_t mmu_idx,
+                              uint64_t guest_dst, const void *host_src, uint64_t len)
+{
+    if ((guest_dst >> 56) != 0) {
+        return false;
+    }
+    uint64_t off = 0;
+    while (off < len) {
+        uint64_t cur = guest_dst + off;
+        uint32_t pg_off = (uint32_t)(cur & ~TARGET_PAGE_MASK);
+        void *h = tlb_vaddr_to_host(env, cur & TARGET_PAGE_MASK, MMU_DATA_STORE, (int)mmu_idx);
+        if (!h) {
+            return false;
+        }
+        uint64_t chunk = MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+        memcpy((uint8_t *)h + pg_off, (const uint8_t *)host_src + off, chunk);
+        off += chunk;
+    }
+    return true;
+}
+
+static void hle_j_free_slot_locked(HleJpegSlot *slot)
+{
+    jpeg_destroy_decompress(&slot->dinfo);
+    g_free(slot->src_buf);
+    slot->src_buf = NULL;
+    g_free(slot->row_buf);
+    slot->row_buf = NULL;
+    slot->row_buf_cap = 0;
+    slot->in_use = false;
+}
+
+static HleJpegSlot *hle_j_lookup(uint64_t h)
+{
+    if ((h & 0xFFFF000000000000ULL) != HLE_J_MAGIC) {
+        return NULL;
+    }
+    uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+    if (idx >= HLE_J_SLOTS) {
+        return NULL;
+    }
+    return &hle_j_slots[idx];
+}
+
+static void hle_jpeg_dispatch(CPUARMState *env, uint32_t mmu_idx, uint64_t op)
+{
+    hle_j_ensure_init();
+    switch (op) {
+    case 14: /* hle_jpeg_start(jpg_buf=x0, jpg_len=x1, cfg_ptr=x2) */ {
+        uint64_t jpg_addr = env->xregs[0];
+        uint64_t jpg_len = env->xregs[1];
+        uint64_t cfg_addr = env->xregs[2];
+        HleJpegStartCfg cfg;
+
+        if (jpg_len == 0 || jpg_len > HLE_J_MAX_SRC ||
+            !hle_copy_from_guest(env, mmu_idx, &cfg, cfg_addr, sizeof(cfg))) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (cfg.out_color_space > JCS_RGB565 || cfg.dct_method > JDCT_FLOAT) {
+            env->xregs[8] = 1;
+            return;
+        }
+
+        uint8_t *src_copy = g_try_malloc((size_t)jpg_len);
+        if (!src_copy) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (!hle_copy_from_guest(env, mmu_idx, src_copy, jpg_addr, jpg_len)) {
+            g_free(src_copy);
+            env->xregs[8] = 1;
+            return;
+        }
+
+        int idx = -1;
+        qemu_mutex_lock(&hle_j_alloc_lock);
+        for (int i = 0; i < HLE_J_SLOTS; i++) {
+            if (!hle_j_slots[i].in_use) {
+                hle_j_slots[i].in_use = true;
+                idx = i;
+                break;
+            }
+        }
+        qemu_mutex_unlock(&hle_j_alloc_lock);
+
+        if (idx < 0) {
+            g_free(src_copy);
+            env->xregs[8] = 1;
+            return;
+        }
+
+        HleJpegSlot *slot = &hle_j_slots[idx];
+        qemu_mutex_lock(&slot->lock);
+        memset(&slot->dinfo, 0, sizeof(slot->dinfo));
+        slot->src_buf = src_copy;
+        slot->row_buf = NULL;
+        slot->row_buf_cap = 0;
+
+        slot->dinfo.err = jpeg_std_error(&slot->jerr.pub);
+        slot->jerr.pub.error_exit = hle_j_error_exit;
+        slot->jerr.pub.emit_message = hle_j_emit_message;
+
+        if (setjmp(slot->jerr.setjmp_buf) != 0) {
+            hle_j_free_slot_locked(slot);
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 1;
+            return;
+        }
+
+        jpeg_create_decompress(&slot->dinfo);
+        jpeg_mem_src(&slot->dinfo, slot->src_buf, (unsigned long)jpg_len);
+        if (jpeg_read_header(&slot->dinfo, TRUE) != JPEG_HEADER_OK) {
+            hle_j_free_slot_locked(slot);
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 1;
+            return;
+        }
+
+        if (cfg.scale_num > 0 && cfg.scale_denom > 0) {
+            slot->dinfo.scale_num = cfg.scale_num;
+            slot->dinfo.scale_denom = cfg.scale_denom;
+        }
+        slot->dinfo.out_color_space = (J_COLOR_SPACE)cfg.out_color_space;
+        slot->dinfo.dct_method = (J_DCT_METHOD)cfg.dct_method;
+        slot->dinfo.do_fancy_upsampling = cfg.do_fancy_upsampling ? TRUE : FALSE;
+        slot->dinfo.do_block_smoothing = cfg.do_block_smoothing ? TRUE : FALSE;
+        slot->dinfo.quantize_colors = FALSE;
+
+        (void)jpeg_start_decompress(&slot->dinfo);
+
+        env->xregs[0] = HLE_J_MAGIC | (uint64_t)idx;
+        env->xregs[1] = ((uint64_t)slot->dinfo.output_width << 32) |
+                        (uint64_t)slot->dinfo.output_height;
+        env->xregs[2] = ((uint64_t)slot->dinfo.out_color_components << 32) |
+                        (uint64_t)slot->dinfo.output_components;
+        env->xregs[3] = (uint64_t)slot->dinfo.rec_outbuf_height;
+        qemu_mutex_unlock(&slot->lock);
+        env->xregs[8] = 0;
+        return;
+    }
+    case 15: /* hle_jpeg_read_scanlines(handle=x0, scanlines=x1, max_lines=x2) */ {
+        HleJpegSlot *slot = hle_j_lookup(env->xregs[0]);
+        uint64_t scanlines_addr = env->xregs[1];
+        uint32_t max_lines = (uint32_t)env->xregs[2];
+        if (!slot || max_lines == 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t batch = MIN(max_lines, HLE_J_MAX_BATCH);
+        uint64_t row_ptrs[HLE_J_MAX_BATCH];
+        if (!hle_copy_from_guest(env, mmu_idx, row_ptrs, scanlines_addr,
+                                 (uint64_t)batch * sizeof(uint64_t))) {
+            env->xregs[8] = 1;
+            return;
+        }
+
+        qemu_mutex_lock(&slot->lock);
+        if (!slot->in_use) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 1;
+            return;
+        }
+        if (setjmp(slot->jerr.setjmp_buf) != 0) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 2;
+            return;
+        }
+
+        size_t stride = (size_t)slot->dinfo.output_width *
+                        (size_t)slot->dinfo.output_components;
+        size_t need = stride * (size_t)batch;
+        if (need > slot->row_buf_cap) {
+            uint8_t *nb = g_try_realloc(slot->row_buf, need);
+            if (!nb) {
+                qemu_mutex_unlock(&slot->lock);
+                env->xregs[8] = 1;
+                return;
+            }
+            slot->row_buf = nb;
+            slot->row_buf_cap = need;
+        }
+
+        JSAMPROW host_rows[HLE_J_MAX_BATCH];
+        for (uint32_t i = 0; i < batch; i++) {
+            host_rows[i] = slot->row_buf + ((size_t)i * stride);
+        }
+
+        JDIMENSION read_n = jpeg_read_scanlines(&slot->dinfo, host_rows, batch);
+        for (JDIMENSION i = 0; i < read_n; i++) {
+            if (!hle_copy_to_guest(env, mmu_idx, row_ptrs[i], host_rows[i], stride)) {
+                qemu_mutex_unlock(&slot->lock);
+                env->xregs[8] = 1;
+                return;
+            }
+        }
+        env->xregs[0] = (uint64_t)read_n;
+        env->xregs[1] = (uint64_t)slot->dinfo.output_scanline;
+        qemu_mutex_unlock(&slot->lock);
+        env->xregs[8] = 0;
+        return;
+    }
+    case 16: /* hle_jpeg_skip_scanlines(handle=x0, num_lines=x1) */ {
+        HleJpegSlot *slot = hle_j_lookup(env->xregs[0]);
+        uint32_t num_lines = (uint32_t)env->xregs[1];
+        if (!slot) {
+            env->xregs[8] = 1;
+            return;
+        }
+        qemu_mutex_lock(&slot->lock);
+        if (!slot->in_use) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 1;
+            return;
+        }
+        if (setjmp(slot->jerr.setjmp_buf) != 0) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 2;
+            return;
+        }
+        JDIMENSION skipped = jpeg_skip_scanlines(&slot->dinfo, num_lines);
+        env->xregs[0] = (uint64_t)skipped;
+        env->xregs[1] = (uint64_t)slot->dinfo.output_scanline;
+        qemu_mutex_unlock(&slot->lock);
+        env->xregs[8] = 0;
+        return;
+    }
+    case 17: /* hle_jpeg_crop_scanline(handle=x0, xoffset=x1, width=x2) */ {
+        HleJpegSlot *slot = hle_j_lookup(env->xregs[0]);
+        JDIMENSION xoff = (JDIMENSION)env->xregs[1];
+        JDIMENSION w = (JDIMENSION)env->xregs[2];
+        if (!slot) {
+            env->xregs[8] = 1;
+            return;
+        }
+        qemu_mutex_lock(&slot->lock);
+        if (!slot->in_use) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 1;
+            return;
+        }
+        if (setjmp(slot->jerr.setjmp_buf) != 0) {
+            qemu_mutex_unlock(&slot->lock);
+            env->xregs[8] = 2;
+            return;
+        }
+        jpeg_crop_scanline(&slot->dinfo, &xoff, &w);
+        env->xregs[0] = (uint64_t)xoff;
+        env->xregs[1] = (uint64_t)w;
+        qemu_mutex_unlock(&slot->lock);
+        env->xregs[8] = 0;
+        return;
+    }
+    case 18: /* hle_jpeg_destroy(handle=x0) */ {
+        HleJpegSlot *slot = hle_j_lookup(env->xregs[0]);
+        if (!slot) {
+            env->xregs[8] = 1;
+            return;
+        }
+        qemu_mutex_lock(&slot->lock);
+        if (slot->in_use) {
+            hle_j_free_slot_locked(slot);
+        }
+        qemu_mutex_unlock(&slot->lock);
+        env->xregs[8] = 0;
+        return;
+    }
+    default:
+        env->xregs[8] = 1;
+        return;
+    }
+}
+#endif
+
 static bool hle_resolve_pages(CPUARMState *env, uint64_t addr, uint64_t len,
                               MMUAccessType acc, uint32_t mmu_idx,
                               uint8_t **pages, uint32_t *num_pages)
@@ -1738,6 +2096,15 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         env->xregs[8] = 0;
         return;
     }
+#ifdef CONFIG_VNC_JPEG
+    case 14: /* hle_jpeg_start(jpg_buf=x0, jpg_len=x1, cfg_ptr=x2) */
+    case 15: /* hle_jpeg_read_scanlines(handle=x0, scanlines=x1, max_lines=x2) */
+    case 16: /* hle_jpeg_skip_scanlines(handle=x0, num_lines=x1) */
+    case 17: /* hle_jpeg_crop_scanline(handle=x0, xoffset=x1, width=x2) */
+    case 18: /* hle_jpeg_destroy(handle=x0) */
+        hle_jpeg_dispatch(env, mmu_idx, op);
+        return;
+#endif
     default:
         env->xregs[8] = 1;
         return;
