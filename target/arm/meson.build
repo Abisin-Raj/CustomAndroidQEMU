@@ -8,6 +8,9 @@ arm_ss.add(files(
 ))
 arm_ss.add(zlib)
 arm_ss.add(when: 'CONFIG_VNC_JPEG', if_true: jpeg)
+if lz4.found()
+  arm_ss.add(lz4)
+endif
 
 arm_ss.add(when: 'CONFIG_KVM', if_true: files('hyp_gdbstub.c', 'kvm.c'), if_false: files('kvm-stub.c'))
 arm_ss.add(when: 'CONFIG_HVF', if_true: files('hyp_gdbstub.c'))

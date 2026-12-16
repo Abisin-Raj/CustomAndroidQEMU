@@ -361,11 +361,68 @@ static uint32_t s1(uint32_t x)
     return ror32(x, 17) ^ ror32(x, 19) ^ (x >> 10);
 }
 
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+static __attribute__((target("sha,sse4.1"))) void
+crypto_sha256_4rounds_shani(__m128i abcd_arm, __m128i efgh_arm, __m128i m_arm,
+                            __m128i *out_abcd, __m128i *out_efgh)
+{
+    __m128i tmp1 = _mm_unpacklo_epi64(abcd_arm, efgh_arm);
+    __m128i tmp2 = _mm_unpackhi_epi64(abcd_arm, efgh_arm);
+    __m128i abef = _mm_shuffle_epi32(tmp1, 0x1B);
+    __m128i cdgh = _mm_shuffle_epi32(tmp2, 0x1B);
+    __m128i new_abef_2 = _mm_sha256rnds2_epu32(cdgh, abef, m_arm);
+    __m128i wk2 = _mm_srli_si128(m_arm, 8);
+    __m128i new_abef_4 = _mm_sha256rnds2_epu32(abef, new_abef_2, wk2);
+    __m128i s_ab = _mm_shuffle_epi32(new_abef_4, 0xB1);
+    __m128i s_cd = _mm_shuffle_epi32(new_abef_2, 0xB1);
+
+    *out_abcd = _mm_unpackhi_epi64(s_ab, s_cd);
+    *out_efgh = _mm_unpacklo_epi64(s_ab, s_cd);
+}
+
+static __attribute__((target("sha,sse4.1"))) void
+crypto_sha256su0_shani(uint64_t *rd, const uint64_t *rm, uint32_t desc)
+{
+    __m128i d = _mm_loadu_si128((const __m128i *)rd);
+    __m128i m = _mm_loadu_si128((const __m128i *)rm);
+
+    _mm_storeu_si128((__m128i *)rd, _mm_sha256msg1_epu32(d, m));
+    clear_tail_16(rd, desc);
+}
+
+static __attribute__((target("sha,sse4.1"))) void
+crypto_sha256su1_shani(uint64_t *rd, const uint64_t *rn, const uint64_t *rm,
+                       uint32_t desc)
+{
+    __m128i d = _mm_loadu_si128((const __m128i *)rd);
+    __m128i n = _mm_loadu_si128((const __m128i *)rn);
+    __m128i m = _mm_loadu_si128((const __m128i *)rm);
+    __m128i w4_7 = _mm_alignr_epi8(m, n, 4);
+
+    _mm_storeu_si128((__m128i *)rd,
+                     _mm_sha256msg2_epu32(_mm_add_epi32(d, w4_7), m));
+    clear_tail_16(rd, desc);
+}
+#endif
+
 void HELPER(crypto_sha256h)(void *vd, void *vn, void *vm, uint32_t desc)
 {
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        __m128i out_abcd, out_efgh;
+        crypto_sha256_4rounds_shani(_mm_loadu_si128((const __m128i *)rd),
+                                    _mm_loadu_si128((const __m128i *)rn),
+                                    _mm_loadu_si128((const __m128i *)rm),
+                                    &out_abcd, &out_efgh);
+        (void)out_efgh;
+        _mm_storeu_si128((__m128i *)rd, out_abcd);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
@@ -401,6 +458,19 @@ void HELPER(crypto_sha256h2)(void *vd, void *vn, void *vm, uint32_t desc)
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        __m128i out_abcd, out_efgh;
+        crypto_sha256_4rounds_shani(_mm_loadu_si128((const __m128i *)rn),
+                                    _mm_loadu_si128((const __m128i *)rd),
+                                    _mm_loadu_si128((const __m128i *)rm),
+                                    &out_abcd, &out_efgh);
+        (void)out_abcd;
+        _mm_storeu_si128((__m128i *)rd, out_efgh);
+        clear_tail_16(vd, desc);
+        return;
+    }
+#endif
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
@@ -427,6 +497,12 @@ void HELPER(crypto_sha256su0)(void *vd, void *vm, uint32_t desc)
 {
     uint64_t *rd = vd;
     uint64_t *rm = vm;
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha256su0_shani(rd, rm, desc);
+        return;
+    }
+#endif
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };
 
@@ -446,6 +522,12 @@ void HELPER(crypto_sha256su1)(void *vd, void *vn, void *vm, uint32_t desc)
     uint64_t *rd = vd;
     uint64_t *rn = vn;
     uint64_t *rm = vm;
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_SHA)) {
+        crypto_sha256su1_shani(rd, rn, rm, desc);
+        return;
+    }
+#endif
     union CRYPTO_STATE d = { .l = { rd[0], rd[1] } };
     union CRYPTO_STATE n = { .l = { rn[0], rn[1] } };
     union CRYPTO_STATE m = { .l = { rm[0], rm[1] } };

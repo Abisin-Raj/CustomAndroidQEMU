@@ -26,6 +26,9 @@
 #include "exec/cpu_ldst.h"
 #include "cpregs.h"
 #include <zlib.h>
+#ifdef CONFIG_LZ4
+#include <lz4.h>
+#endif
 #ifdef CONFIG_VNC_JPEG
 #include <jpeglib.h>
 #include <setjmp.h>
@@ -1243,10 +1246,13 @@ void HELPER(vesb)(CPUARMState *env)
     }
 }
 
-#define HLE_MAX_PAGES 64
+#define HLE_MAX_PAGES 256
 #define HLE_MAX_BYTES (HLE_MAX_PAGES * TARGET_PAGE_SIZE)
 #define HLE_Z_MAGIC 0x484C000000000000ULL
+#define HLE_ZDEF_MAGIC 0x484D000000000000ULL
 #define HLE_Z_SLOTS 512
+#define HLE_ZDEF_SLOTS 256
+#define HLE_COMP_MAX (16u * 1024u * 1024u)
 
 typedef struct {
     bool in_use;
@@ -1254,15 +1260,103 @@ typedef struct {
 } HleZSlot;
 
 static HleZSlot hle_z_slots[HLE_Z_SLOTS];
+static HleZSlot hle_zdef_slots[HLE_ZDEF_SLOTS];
 static QemuMutex hle_z_lock;
+static QemuMutex hle_zdef_lock;
 static gsize hle_z_init_once;
 
 static void hle_z_ensure_init(void)
 {
     if (g_once_init_enter(&hle_z_init_once)) {
         qemu_mutex_init(&hle_z_lock);
+        qemu_mutex_init(&hle_zdef_lock);
         g_once_init_leave(&hle_z_init_once, 1);
     }
+}
+
+static bool hle_z_run_stream(CPUARMState *env, uint32_t mmu_idx, z_stream *zs,
+                             bool is_deflate, uint64_t in_addr, uint64_t in_len,
+                             uint64_t out_addr, uint64_t out_len, int flush,
+                             uint64_t *in_used_out, uint64_t *out_used_out,
+                             int *zret_out)
+{
+    uint64_t in_off = 0, out_off = 0;
+    int zret = Z_OK;
+    bool did_any = false;
+
+    while (true) {
+        void *h_in = NULL;
+        void *h_out = NULL;
+        uInt s_chunk = 0, d_chunk = 0;
+        if (in_off < in_len) {
+            uint64_t cur_in = in_addr + in_off;
+            uint32_t pg_off = (uint32_t)(cur_in & ~TARGET_PAGE_MASK);
+            h_in = tlb_vaddr_to_host(env, cur_in & TARGET_PAGE_MASK,
+                                     MMU_DATA_LOAD, (int)mmu_idx);
+            if (!h_in) {
+                break;
+            }
+            s_chunk = (uInt)MIN(in_len - in_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            h_in = (uint8_t *)h_in + pg_off;
+        }
+        if (out_off < out_len) {
+            uint64_t cur_out = out_addr + out_off;
+            uint32_t pg_off = (uint32_t)(cur_out & ~TARGET_PAGE_MASK);
+            h_out = tlb_vaddr_to_host(env, cur_out & TARGET_PAGE_MASK,
+                                      MMU_DATA_STORE, (int)mmu_idx);
+            if (!h_out) {
+                break;
+            }
+            d_chunk = (uInt)MIN(out_len - out_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            h_out = (uint8_t *)h_out + pg_off;
+        }
+        zs->next_in = (Bytef *)h_in;
+        zs->avail_in = s_chunk;
+        zs->next_out = (Bytef *)h_out;
+        zs->avail_out = d_chunk;
+
+        int step_flush;
+        if (is_deflate) {
+            step_flush = (in_off + s_chunk >= in_len) ? flush : Z_NO_FLUSH;
+            zret = deflate(zs, step_flush);
+        } else {
+            step_flush = (in_off + s_chunk >= in_len && out_off + d_chunk >= out_len)
+                             ? flush : Z_NO_FLUSH;
+            zret = inflate(zs, step_flush);
+        }
+        did_any = true;
+        in_off += (s_chunk - zs->avail_in);
+        out_off += (d_chunk - zs->avail_out);
+        if (zret != Z_OK && zret != Z_BUF_ERROR) {
+            break;
+        }
+        if (is_deflate) {
+            if (out_off >= out_len && zs->avail_out == 0) {
+                break;
+            }
+            if (in_off >= in_len && zs->avail_in == 0 && zs->avail_out > 0) {
+                break;
+            }
+        } else {
+            if ((in_off >= in_len && zs->avail_in == 0) ||
+                (out_off >= out_len && zs->avail_out == 0)) {
+                if (zs->avail_out > 0 || out_off >= out_len) {
+                    break;
+                }
+            }
+        }
+        if (s_chunk == 0 && d_chunk == 0) {
+            break;
+        }
+    }
+
+    if (!did_any && (in_len > 0 || out_len > 0)) {
+        return false;
+    }
+    *in_used_out = in_off;
+    *out_used_out = out_off;
+    *zret_out = zret;
+    return true;
 }
 
 #ifdef CONFIG_VNC_JPEG
@@ -1972,51 +2066,19 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         z_stream *zs = &hle_z_slots[idx].strm;
         uint64_t in_off = 0, out_off = 0;
         int zret = Z_OK;
-        bool did_any = false;
-        while (true) {
-            void *h_in = NULL;
-            void *h_out = NULL;
-            uInt s_chunk = 0, d_chunk = 0;
-            if (in_off < in_len) {
-                uint64_t cur_in = in_addr + in_off;
-                uint32_t pg_off = (uint32_t)(cur_in & ~TARGET_PAGE_MASK);
-                h_in = tlb_vaddr_to_host(env, cur_in & TARGET_PAGE_MASK, MMU_DATA_LOAD, (int)mmu_idx);
-                if (!h_in) break;
-                s_chunk = (uInt)MIN(in_len - in_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
-                h_in = (uint8_t *)h_in + pg_off;
-            }
-            if (out_off < out_len) {
-                uint64_t cur_out = out_addr + out_off;
-                uint32_t pg_off = (uint32_t)(cur_out & ~TARGET_PAGE_MASK);
-                h_out = tlb_vaddr_to_host(env, cur_out & TARGET_PAGE_MASK, MMU_DATA_STORE, (int)mmu_idx);
-                if (!h_out) break;
-                d_chunk = (uInt)MIN(out_len - out_off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
-                h_out = (uint8_t *)h_out + pg_off;
-            }
-            zs->next_in = (Bytef *)h_in;
-            zs->avail_in = s_chunk;
-            zs->next_out = (Bytef *)h_out;
-            zs->avail_out = d_chunk;
-            int step_flush = (in_off + s_chunk >= in_len && out_off + d_chunk >= out_len) ? flush : Z_NO_FLUSH;
-            zret = inflate(zs, step_flush);
-            did_any = true;
-            in_off += (s_chunk - zs->avail_in);
-            out_off += (d_chunk - zs->avail_out);
-            if (zret != Z_OK && zret != Z_BUF_ERROR) break;
-            if ((in_off >= in_len && zs->avail_in == 0) || (out_off >= out_len && zs->avail_out == 0)) {
-                if (zs->avail_out > 0 || out_off >= out_len) break;
-            }
-            if (s_chunk == 0 && d_chunk == 0) break;
-        }
+        bool ok = hle_z_run_stream(env, mmu_idx, zs, false, in_addr, in_len,
+                                   out_addr, out_len, flush,
+                                   &in_off, &out_off, &zret);
+        uLong adler_val = zs->adler;
         qemu_mutex_unlock(&hle_z_lock);
-        if (!did_any && (in_len > 0 || out_len > 0)) {
+        if (!ok) {
             env->xregs[8] = 1;
             return;
         }
         env->xregs[0] = in_off;
         env->xregs[1] = out_off;
         env->xregs[2] = (uint64_t)(int64_t)zret;
-        env->xregs[3] = (uint64_t)zs->adler;
+        env->xregs[3] = (uint64_t)adler_val;
         env->xregs[8] = 0;
         return;
     }
@@ -2105,6 +2167,239 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         hle_jpeg_dispatch(env, mmu_idx, op);
         return;
 #endif
+    case 19: /* hle_deflate_init2(level=x0, method=x1, wb=x2, mem=x3, strat=x4) -> x0=handle */ {
+        int level = (int)(int64_t)env->xregs[0];
+        int method = (int)(int64_t)env->xregs[1];
+        int wb = (int)(int64_t)env->xregs[2];
+        int mem = (int)(int64_t)env->xregs[3];
+        int strat = (int)(int64_t)env->xregs[4];
+        hle_z_ensure_init();
+        int idx = -1;
+        qemu_mutex_lock(&hle_zdef_lock);
+        for (int i = 0; i < HLE_ZDEF_SLOTS; i++) {
+            if (!hle_zdef_slots[i].in_use) {
+                memset(&hle_zdef_slots[i].strm, 0, sizeof(z_stream));
+                if (deflateInit2(&hle_zdef_slots[i].strm, level, method, wb, mem, strat) == Z_OK) {
+                    hle_zdef_slots[i].in_use = true;
+                    idx = i;
+                }
+                break;
+            }
+        }
+        qemu_mutex_unlock(&hle_zdef_lock);
+        if (idx < 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        env->xregs[0] = HLE_ZDEF_MAGIC | (uint64_t)idx;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 20: /* hle_deflate(handle=x0, in=x1, in_len=x2, out=x3, out_len=x4, flush=x5) */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_ZDEF_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_ZDEF_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t in_addr = env->xregs[1];
+        uint64_t in_len = env->xregs[2];
+        uint64_t out_addr = env->xregs[3];
+        uint64_t out_len = env->xregs[4];
+        int flush = (int)(int64_t)env->xregs[5];
+        if ((in_addr >> 56) != 0 || (out_addr >> 56) != 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_zdef_lock);
+        if (!hle_zdef_slots[idx].in_use) {
+            qemu_mutex_unlock(&hle_zdef_lock);
+            env->xregs[8] = 1;
+            return;
+        }
+        z_stream *zs = &hle_zdef_slots[idx].strm;
+        uint64_t in_off = 0, out_off = 0;
+        int zret = Z_OK;
+        bool ok = hle_z_run_stream(env, mmu_idx, zs, true, in_addr, in_len,
+                                   out_addr, out_len, flush,
+                                   &in_off, &out_off, &zret);
+        uLong adler_val = zs->adler;
+        qemu_mutex_unlock(&hle_zdef_lock);
+        if (!ok) {
+            env->xregs[8] = 1;
+            return;
+        }
+        env->xregs[0] = in_off;
+        env->xregs[1] = out_off;
+        env->xregs[2] = (uint64_t)(int64_t)zret;
+        env->xregs[3] = (uint64_t)adler_val;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 21: /* hle_deflate_end(handle=x0) -> x0=zret */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_ZDEF_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_ZDEF_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_zdef_lock);
+        int zret = Z_STREAM_ERROR;
+        if (hle_zdef_slots[idx].in_use) {
+            zret = deflateEnd(&hle_zdef_slots[idx].strm);
+            hle_zdef_slots[idx].in_use = false;
+        }
+        qemu_mutex_unlock(&hle_zdef_lock);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 22: /* hle_deflate_reset(handle=x0) -> x0=zret */ {
+        uint64_t h = env->xregs[0];
+        if ((h & 0xFFFF000000000000ULL) != HLE_ZDEF_MAGIC) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t idx = (uint32_t)(h & 0xFFFFFFFFULL);
+        if (idx >= HLE_ZDEF_SLOTS) {
+            env->xregs[8] = 1;
+            return;
+        }
+        hle_z_ensure_init();
+        qemu_mutex_lock(&hle_zdef_lock);
+        int zret = Z_STREAM_ERROR;
+        if (hle_zdef_slots[idx].in_use) {
+            zret = deflateReset(&hle_zdef_slots[idx].strm);
+        }
+        qemu_mutex_unlock(&hle_zdef_lock);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 23: /* hle_compress2(dst=x0, dstLen=x1, src=x2, srcLen=x3, level=x4) -> x0=zret, x1=written */ {
+        uint64_t dst = env->xregs[0];
+        uint64_t dst_len = env->xregs[1];
+        uint64_t src = env->xregs[2];
+        uint64_t src_len = env->xregs[3];
+        int level = (int)(int64_t)env->xregs[4];
+        if (dst_len == 0 || src_len > HLE_COMP_MAX || dst_len > HLE_COMP_MAX) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *sbuf = src_len ? g_try_malloc((size_t)src_len) : NULL;
+        uint8_t *dbuf = g_try_malloc((size_t)dst_len);
+        if ((src_len && !sbuf) || !dbuf) {
+            g_free(sbuf);
+            g_free(dbuf);
+            env->xregs[8] = 1;
+            return;
+        }
+        if (src_len && !hle_copy_from_guest(env, mmu_idx, sbuf, src, src_len)) {
+            g_free(sbuf);
+            g_free(dbuf);
+            env->xregs[8] = 1;
+            return;
+        }
+        uLongf out_len = (uLongf)dst_len;
+        int zret = compress2(dbuf, &out_len, sbuf ? sbuf : (const Bytef *)"", (uLong)src_len, level);
+        g_free(sbuf);
+        if (out_len > 0 && !hle_copy_to_guest(env, mmu_idx, dst, dbuf, (uint64_t)out_len)) {
+            g_free(dbuf);
+            env->xregs[1] = (uint64_t)out_len;
+            env->xregs[8] = 1;
+            return;
+        }
+        g_free(dbuf);
+        env->xregs[0] = (uint64_t)(int64_t)zret;
+        env->xregs[1] = (uint64_t)out_len;
+        env->xregs[8] = 0;
+        return;
+    }
+#ifdef CONFIG_LZ4
+    case 24: /* hle_lz4_compress_fast(src=x0, dst=x1, srcSize=x2, dstCap=x3, accel=x4) -> x0=res */
+    case 25: /* hle_lz4_decompress_safe(src=x0, dst=x1, compSize=x2, maxOut=x3) -> x0=res */ {
+        uint64_t src = env->xregs[0];
+        uint64_t dst = env->xregs[1];
+        uint64_t s_len = env->xregs[2];
+        uint64_t d_cap = env->xregs[3];
+        if (s_len == 0 || d_cap == 0 || s_len > HLE_COMP_MAX || d_cap > HLE_COMP_MAX) {
+            env->xregs[8] = 1;
+            return;
+        }
+        char *sbuf = g_try_malloc((size_t)s_len);
+        char *dbuf = g_try_malloc((size_t)d_cap);
+        if (!sbuf || !dbuf || !hle_copy_from_guest(env, mmu_idx, sbuf, src, s_len)) {
+            g_free(sbuf);
+            g_free(dbuf);
+            env->xregs[8] = 1;
+            return;
+        }
+        int res;
+        if (op == 24) {
+            int accel = (int)(int64_t)env->xregs[4];
+            res = LZ4_compress_fast(sbuf, dbuf, (int)s_len, (int)d_cap, accel);
+        } else {
+            res = LZ4_decompress_safe(sbuf, dbuf, (int)s_len, (int)d_cap);
+        }
+        g_free(sbuf);
+        if (res > 0 && !hle_copy_to_guest(env, mmu_idx, dst, dbuf, (uint64_t)res)) {
+            g_free(dbuf);
+            env->xregs[1] = (uint64_t)res;
+            env->xregs[8] = 1;
+            return;
+        }
+        g_free(dbuf);
+        env->xregs[0] = (uint64_t)(int64_t)res;
+        env->xregs[1] = (uint64_t)(res > 0 ? res : 0);
+        env->xregs[8] = 0;
+        return;
+    }
+#endif
+    case 26: /* hle_memchr(s=x0, c=x1, n=x2) -> x0=ptr_or_0 */ {
+        uint64_t s = env->xregs[0];
+        int c = (int)(env->xregs[1] & 0xff);
+        uint64_t len = env->xregs[2];
+        if (len == 0) {
+            env->xregs[0] = 0;
+            env->xregs[8] = 0;
+            return;
+        }
+        if ((s >> 56) != 0 || len > HLE_MAX_BYTES) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (!hle_resolve_pages(env, s, len, MMU_DATA_LOAD, mmu_idx, src_p, &ns)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < len) {
+            uint64_t pos = s + off;
+            uint32_t pg_off = (uint32_t)(pos & ~TARGET_PAGE_MASK);
+            uint64_t chunk = MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            uint32_t si = (uint32_t)(((pos & TARGET_PAGE_MASK) - (s & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            const void *hit = memchr(src_p[si] + pg_off, c, (size_t)chunk);
+            if (hit) {
+                env->xregs[0] = pos + (uint64_t)((const uint8_t *)hit - (src_p[si] + pg_off));
+                env->xregs[8] = 0;
+                return;
+            }
+            off += chunk;
+        }
+        env->xregs[0] = 0;
+        env->xregs[8] = 0;
+        return;
+    }
     default:
         env->xregs[8] = 1;
         return;

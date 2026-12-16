@@ -25,6 +25,10 @@
 #include "qemu/int128.h"
 #include "crypto/clmul.h"
 #include "vec_internal.h"
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+#include "host/cpuinfo.h"
+#include <immintrin.h>
+#endif
 
 /*
  * Data for expanding active predicate bits to bytes, for byte elements.
@@ -2274,11 +2278,33 @@ void HELPER(gvec_pmul_b)(void *vd, void *vn, void *vm, uint32_t desc)
  * Because of the lanes are not accessed in strict columns,
  * this probably cannot be turned into a generic helper.
  */
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+static __attribute__((target("pclmul,sse4.1"))) void
+gvec_pmull_q_pclmul(uint64_t *d, const uint64_t *n, const uint64_t *m,
+                    intptr_t opr_sz, intptr_t hi)
+{
+    for (intptr_t i = 0; i < opr_sz / 8; i += 2) {
+        __m128i prod = _mm_clmulepi64_si128(
+            _mm_cvtsi64_si128((long long)n[i + hi]),
+            _mm_cvtsi64_si128((long long)m[i + hi]), 0x00);
+        _mm_storeu_si128((__m128i *)(d + i), prod);
+    }
+}
+#endif
+
 void HELPER(gvec_pmull_q)(void *vd, void *vn, void *vm, uint32_t desc)
 {
     intptr_t i, opr_sz = simd_oprsz(desc);
     intptr_t hi = simd_data(desc);
     uint64_t *d = vd, *n = vn, *m = vm;
+
+#if defined(__x86_64__) && !HOST_BIG_ENDIAN
+    if (likely(cpuinfo & CPUINFO_PCLMUL)) {
+        gvec_pmull_q_pclmul(d, n, m, opr_sz, hi);
+        clear_tail(d, opr_sz, simd_maxsz(desc));
+        return;
+    }
+#endif
 
     for (i = 0; i < opr_sz / 8; i += 2) {
         Int128 r = clmul_64(n[i + hi], m[i + hi]);
