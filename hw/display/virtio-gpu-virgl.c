@@ -14,6 +14,7 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/iov.h"
+#include "qemu/main-loop.h"
 #include "trace.h"
 #include "hw/virtio/virtio.h"
 #include "hw/virtio/virtio-gpu.h"
@@ -624,10 +625,23 @@ out_unbind:
     }
 }
 
-static void virgl_write_fence(void *opaque, uint32_t fence)
+static void virtio_gpu_drain_fences(VirtIOGPU *g)
 {
-    VirtIOGPU *g = opaque;
     struct virtio_gpu_ctrl_command *cmd, *tmp;
+    uint32_t fence = 0;
+    bool have_fence = false;
+
+    qemu_spin_lock(&g->fence_lock);
+    if (g->has_pending_fence) {
+        fence = g->pending_fence;
+        have_fence = true;
+        g->has_pending_fence = false;
+    }
+    qemu_spin_unlock(&g->fence_lock);
+
+    if (!have_fence) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
         /*
@@ -645,6 +659,28 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
             fprintf(stderr, "inflight: %3d (-)\r", g->inflight);
         }
+    }
+}
+
+static void virgl_write_fence(void *opaque, uint32_t fence)
+{
+    VirtIOGPU *g = opaque;
+
+    /*
+     * With VIRGL_RENDERER_ASYNC_FENCE_CB enabled, virglrenderer invokes this
+     * callback from its sync thread without holding BQL. Buffer the highest
+     * retired fence under fence_lock and wake fence_bh to retire g->fenceq on
+     * the main loop under BQL.
+     */
+    qemu_spin_lock(&g->fence_lock);
+    if (!g->has_pending_fence || fence > g->pending_fence) {
+        g->pending_fence = fence;
+        g->has_pending_fence = true;
+    }
+    qemu_spin_unlock(&g->fence_lock);
+
+    if (g->fence_bh) {
+        qemu_bh_schedule(g->fence_bh);
     }
 }
 
@@ -709,17 +745,32 @@ static void virtio_gpu_print_stats(void *opaque)
     timer_mod(g->print_stats, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 }
 
-static void virtio_gpu_fence_poll(void *opaque)
+static void virtio_gpu_fence_bh(void *opaque)
 {
     VirtIOGPU *g = opaque;
 
-    virgl_renderer_poll();
+    virtio_gpu_drain_fences(g);
     virtio_gpu_process_cmdq(g);
     if (g->parent_obj.scanout[0].con) {
         dpy_gl_ctx_make_current(g->parent_obj.scanout[0].con, NULL);
     }
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        timer_mod(g->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+        timer_mod(g->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    }
+}
+
+static void virtio_gpu_fence_poll(void *opaque)
+{
+    VirtIOGPU *g = opaque;
+
+    virgl_renderer_poll();
+    virtio_gpu_drain_fences(g);
+    virtio_gpu_process_cmdq(g);
+    if (g->parent_obj.scanout[0].con) {
+        dpy_gl_ctx_make_current(g->parent_obj.scanout[0].con, NULL);
+    }
+    if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
+        timer_mod(g->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 }
 
@@ -741,12 +792,17 @@ void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g)
 void virtio_gpu_virgl_reset(VirtIOGPU *g)
 {
     virgl_renderer_reset();
+    qemu_spin_lock(&g->fence_lock);
+    g->has_pending_fence = false;
+    g->pending_fence = 0;
+    qemu_spin_unlock(&g->fence_lock);
 }
 
 int virtio_gpu_virgl_init(VirtIOGPU *g)
 {
     int ret;
     uint32_t flags = 0;
+    uint32_t base_flags = 0;
 
 #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4
     if (qemu_egl_display) {
@@ -756,11 +812,26 @@ int virtio_gpu_virgl_init(VirtIOGPU *g)
 #endif
 #ifdef VIRGL_RENDERER_D3D11_SHARE_TEXTURE
     if (qemu_egl_angle_d3d) {
-        flags |= VIRGL_RENDERER_D3D11_SHARE_TEXTURE;
+        base_flags |= VIRGL_RENDERER_D3D11_SHARE_TEXTURE;
     }
 #endif
+    flags = base_flags;
+#ifdef VIRGL_RENDERER_THREAD_SYNC
+    flags |= VIRGL_RENDERER_THREAD_SYNC;
+#endif
+#ifdef VIRGL_RENDERER_ASYNC_FENCE_CB
+    flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
+#endif
+
+    if (!g->fence_bh) {
+        g->fence_bh = qemu_bh_new(virtio_gpu_fence_bh, g);
+    }
 
     ret = virgl_renderer_init(g, flags, &virtio_gpu_3d_cbs);
+    if (ret != 0 && flags != base_flags) {
+        error_report("virgl async init failed (%d), retrying sync mode", ret);
+        ret = virgl_renderer_init(g, base_flags, &virtio_gpu_3d_cbs);
+    }
     if (ret != 0) {
         error_report("virgl could not be initialized: %d", ret);
         return ret;

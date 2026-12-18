@@ -1527,6 +1527,7 @@ void virtio_gpu_device_realize(DeviceState *qdev, Error **errp)
     g->cursor_bh = virtio_bh_new_guarded(qdev, virtio_gpu_cursor_bh, g);
     g->reset_bh = qemu_bh_new(virtio_gpu_reset_bh, g);
     qemu_cond_init(&g->reset_cond);
+    qemu_spin_init(&g->fence_lock);
     QTAILQ_INIT(&g->reslist);
     QTAILQ_INIT(&g->cmdq);
     QTAILQ_INIT(&g->fenceq);
@@ -1539,6 +1540,9 @@ static void virtio_gpu_device_unrealize(DeviceState *qdev)
     g_clear_pointer(&g->ctrl_bh, qemu_bh_delete);
     g_clear_pointer(&g->cursor_bh, qemu_bh_delete);
     g_clear_pointer(&g->reset_bh, qemu_bh_delete);
+    g_clear_pointer(&g->fence_bh, qemu_bh_delete);
+    g_clear_pointer(&g->fence_poll, timer_free);
+    qemu_spin_destroy(&g->fence_lock);
     qemu_cond_destroy(&g->reset_cond);
     virtio_gpu_base_device_unrealize(qdev);
 }

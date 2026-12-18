@@ -75,6 +75,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
     force_rcu.cpu = cpu;
     rcu_add_force_rcu_notifier(&force_rcu.notifier);
     tcg_register_thread();
+#ifdef _WIN32
+    qemu_win32_split_core_apply_tcg(cpu->cpu_index);
+#endif
 
     bql_lock();
     qemu_thread_get_self(cpu->thread);

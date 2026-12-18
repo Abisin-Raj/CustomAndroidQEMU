@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/thread.h"
 #include "qemu-main.h"
 #include "sysemu/sysemu.h"
 
@@ -42,8 +43,20 @@ int qemu_default_main(void)
 
 int (*qemu_main)(void) = qemu_default_main;
 
+#ifdef _WIN32
+/*
+ * Hint hybrid-graphics drivers to run QEMU and ANGLE/VirGL on the high-performance
+ * discrete GPU so shared D3D11 textures match the host display process LUID.
+ */
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+#endif
+
 int main(int argc, char **argv)
 {
     qemu_init(argc, argv);
+#ifdef _WIN32
+    qemu_win32_split_core_apply_display();
+#endif
     return qemu_main();
 }

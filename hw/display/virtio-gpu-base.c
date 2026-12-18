@@ -59,8 +59,10 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
     qemu_edid_info info = {
         .width_mm = g->req_state[scanout].width_mm,
         .height_mm = g->req_state[scanout].height_mm,
-        .prefx = g->req_state[scanout].width,
-        .prefy = g->req_state[scanout].height,
+        .prefx = g->req_state[scanout].width ? g->req_state[scanout].width : g->conf.xres,
+        .prefy = g->req_state[scanout].height ? g->req_state[scanout].height : g->conf.yres,
+        .maxx = g->req_state[scanout].width ? g->req_state[scanout].width : g->conf.xres,
+        .maxy = g->req_state[scanout].height ? g->req_state[scanout].height : g->conf.yres,
         .refresh_rate = g->req_state[scanout].refresh_rate,
     };
 

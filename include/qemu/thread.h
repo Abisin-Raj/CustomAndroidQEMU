@@ -198,6 +198,10 @@ void qemu_thread_get_self(QemuThread *thread);
 bool qemu_thread_is_self(QemuThread *thread);
 G_NORETURN void qemu_thread_exit(void *retval);
 void qemu_thread_naming(bool enable);
+#ifdef _WIN32
+void qemu_win32_split_core_apply_display(void);
+void qemu_win32_split_core_apply_tcg(int vcpu_index);
+#endif
 
 struct Notifier;
 /**

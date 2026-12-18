@@ -6,6 +6,9 @@
 #include "ui/egl-helpers.h"
 #include "ui/egl-context.h"
 #include "ui/shader.h"
+#ifdef WIN32
+#include "ui/shared-frame-win32.h"
+#endif
 
 typedef struct egl_dpy {
     DisplayChangeListener dcl;
@@ -17,6 +20,9 @@ typedef struct egl_dpy {
     bool y_0_top;
     uint32_t pos_x;
     uint32_t pos_y;
+#ifdef WIN32
+    QemuSharedFrameState *shm;
+#endif
 } egl_dpy;
 
 /* ------------------------------------------------------------------ */
@@ -29,6 +35,13 @@ static void egl_refresh(DisplayChangeListener *dcl)
 static void egl_gfx_update(DisplayChangeListener *dcl,
                            int x, int y, int w, int h)
 {
+#ifdef WIN32
+    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+
+    if (edpy->shm && !edpy->guest_fb.texture && edpy->ds) {
+        qemu_shared_frame_publish_surface(edpy->shm, edpy->ds);
+    }
+#endif
 }
 
 static void egl_gfx_switch(DisplayChangeListener *dcl,
@@ -37,6 +50,11 @@ static void egl_gfx_switch(DisplayChangeListener *dcl,
     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
 
     edpy->ds = new_surface;
+#ifdef WIN32
+    if (edpy->shm && !edpy->guest_fb.texture && new_surface) {
+        qemu_shared_frame_publish_surface(edpy->shm, new_surface);
+    }
+#endif
 }
 
 static QEMUGLContext egl_create_context(DisplayGLCtx *dgc,
@@ -78,11 +96,16 @@ static void egl_scanout_texture(DisplayChangeListener *dcl,
     egl_fb_setup_for_tex(&edpy->guest_fb,
                          backing_width, backing_height, backing_id, false);
 
-    /* dest framebuffer */
-    if (edpy->blit_fb.width  != backing_width ||
-        edpy->blit_fb.height != backing_height) {
-        egl_fb_destroy(&edpy->blit_fb);
-        egl_fb_setup_new_tex(&edpy->blit_fb, backing_width, backing_height);
+    /* dest framebuffer (defer allocation if shared zero-copy skips 2D readback) */
+#ifdef WIN32
+    if (!edpy->shm || qemu_shared_frame_wants_2d_readback(edpy->shm))
+#endif
+    {
+        if (edpy->blit_fb.width  != backing_width ||
+            edpy->blit_fb.height != backing_height) {
+            egl_fb_destroy(&edpy->blit_fb);
+            egl_fb_setup_new_tex(&edpy->blit_fb, backing_width, backing_height);
+        }
     }
     eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
                    EGL_NO_CONTEXT);
@@ -152,6 +175,7 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
                               uint32_t w, uint32_t h)
 {
     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+    bool published_gl = false;
 
     if (!edpy->guest_fb.texture || !edpy->ds) {
         return;
@@ -160,6 +184,37 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
 
     eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
                    qemu_egl_rn_ctx);
+
+#ifdef WIN32
+    if (edpy->shm && qemu_shared_frame_is_active(edpy->shm)) {
+        published_gl = qemu_shared_frame_publish_gl(
+            edpy->shm,
+            edpy->guest_fb.texture,
+            edpy->cursor_fb.texture,
+            edpy->cursor_fb.width,
+            edpy->cursor_fb.height,
+            edpy->pos_x,
+            edpy->pos_y,
+            edpy->guest_fb.width,
+            edpy->guest_fb.height,
+            edpy->y_0_top);
+        if (published_gl && !qemu_shared_frame_wants_2d_readback(edpy->shm)) {
+            eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                           EGL_NO_CONTEXT);
+            return;
+        }
+        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                       qemu_egl_rn_ctx);
+    }
+#endif
+
+    if (edpy->blit_fb.width  != edpy->guest_fb.width ||
+        edpy->blit_fb.height != edpy->guest_fb.height) {
+        egl_fb_destroy(&edpy->blit_fb);
+        egl_fb_setup_new_tex(&edpy->blit_fb,
+                             edpy->guest_fb.width, edpy->guest_fb.height);
+    }
+
     if (edpy->cursor_fb.texture) {
         /* have cursor -> render using textures */
         egl_texture_blit(edpy->gls, &edpy->blit_fb, &edpy->guest_fb,
@@ -175,6 +230,11 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
     egl_fb_read(edpy->ds, &edpy->blit_fb);
     eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
                    EGL_NO_CONTEXT);
+#ifdef WIN32
+    if (edpy->shm && !published_gl && qemu_shared_frame_is_active(edpy->shm)) {
+        qemu_shared_frame_publish_surface(edpy->shm, edpy->ds);
+    }
+#endif
     dpy_gfx_update(edpy->dcl.con, x, y, w, h);
 }
 
@@ -246,6 +306,11 @@ static void egl_headless_init(DisplayState *ds, DisplayOptions *opts)
         edpy->dcl.con = con;
         edpy->dcl.ops = &egl_ops;
         edpy->gls = qemu_gl_init_shader();
+#ifdef WIN32
+        if (idx == 0) {
+            edpy->shm = qemu_shared_frame_init();
+        }
+#endif
         ctx = g_new0(DisplayGLCtx, 1);
         ctx->ops = &eglctx_ops;
         qemu_console_set_display_gl_ctx(con, ctx);

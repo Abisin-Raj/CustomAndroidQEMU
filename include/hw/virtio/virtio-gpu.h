@@ -197,6 +197,10 @@ struct VirtIOGPU {
 
     bool processing_cmdq;
     QEMUTimer *fence_poll;
+    QEMUBH *fence_bh;
+    QemuSpin fence_lock;
+    uint32_t pending_fence;
+    bool has_pending_fence;
     QEMUTimer *print_stats;
 
     uint32_t inflight;

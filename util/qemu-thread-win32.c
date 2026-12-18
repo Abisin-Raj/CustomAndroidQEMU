@@ -19,6 +19,99 @@
 
 static bool name_threads;
 
+static INIT_ONCE g_split_core_once = INIT_ONCE_STATIC_INIT;
+static bool g_split_core_enabled = false;
+static KAFFINITY g_split_all_mask = 0;
+static KAFFINITY g_split_display_mask = 0;
+static KAFFINITY g_split_non_display_mask = 0;
+static KAFFINITY g_split_tcg_masks[64];
+static int g_split_tcg_count = 0;
+
+static BOOL CALLBACK init_split_core_topology(PINIT_ONCE once, PVOID param,
+                                               PVOID *ctx)
+{
+    const char *env = getenv("CUSTOM_ANDROID_SPLIT_CORE");
+    DWORD len = 0;
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buf = NULL;
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX ptr = NULL;
+    DWORD offset = 0;
+    int core_count = 0;
+
+    (void)once;
+    (void)param;
+    (void)ctx;
+
+    if (!env || strcmp(env, "1") != 0) {
+        return TRUE;
+    }
+
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) {
+        return TRUE;
+    }
+
+    buf = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)g_malloc(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len)) {
+        g_free(buf);
+        return TRUE;
+    }
+
+    ptr = buf;
+    while (offset < len && core_count < 64) {
+        if (ptr->Relationship == RelationProcessorCore &&
+            ptr->Processor.GroupCount >= 1) {
+            KAFFINITY m = ptr->Processor.GroupMask[0].Mask;
+            if (m != 0 && ptr->Processor.GroupMask[0].Group == 0) {
+                g_split_tcg_masks[core_count++] = m;
+                g_split_all_mask |= m;
+            }
+        }
+        if (ptr->Size == 0) {
+            break;
+        }
+        offset += ptr->Size;
+        ptr = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)((uint8_t *)buf + offset);
+    }
+    g_free(buf);
+
+    if (core_count >= 3) {
+        g_split_display_mask = g_split_tcg_masks[core_count - 1];
+        g_split_tcg_count = core_count - 1;
+        g_split_non_display_mask = g_split_all_mask & ~g_split_display_mask;
+        if (g_split_non_display_mask != 0 && g_split_display_mask != 0) {
+            g_split_core_enabled = true;
+            fprintf(stderr,
+                    "qemu: N+1 split-core enabled (%d TCG cores, display_mask=0x%llx)\n",
+                    g_split_tcg_count,
+                    (unsigned long long)g_split_display_mask);
+        }
+    }
+    return TRUE;
+}
+
+static void ensure_split_core_init(void)
+{
+    InitOnceExecuteOnce(&g_split_core_once, init_split_core_topology, NULL, NULL);
+}
+
+void qemu_win32_split_core_apply_display(void)
+{
+    ensure_split_core_init();
+    if (g_split_core_enabled && g_split_display_mask) {
+        SetThreadAffinityMask(GetCurrentThread(), g_split_display_mask);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+void qemu_win32_split_core_apply_tcg(int vcpu_index)
+{
+    ensure_split_core_init();
+    if (g_split_core_enabled && g_split_tcg_count > 0) {
+        int idx = (vcpu_index >= 0) ? (vcpu_index % g_split_tcg_count) : 0;
+        SetThreadAffinityMask(GetCurrentThread(), g_split_tcg_masks[idx]);
+    }
+}
+
 typedef HRESULT (WINAPI *pSetThreadDescription) (HANDLE hThread,
                                                  PCWSTR lpThreadDescription);
 static pSetThreadDescription SetThreadDescriptionFunc;
@@ -408,6 +501,10 @@ static unsigned __stdcall win32_start_routine(void *arg)
     void *thread_arg = data->arg;
 
     qemu_thread_data = data;
+    ensure_split_core_init();
+    if (g_split_core_enabled && g_split_non_display_mask) {
+        SetThreadAffinityMask(GetCurrentThread(), g_split_non_display_mask);
+    }
     qemu_thread_exit(start_routine(thread_arg));
     abort();
 }
