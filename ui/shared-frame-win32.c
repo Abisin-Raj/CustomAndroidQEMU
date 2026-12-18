@@ -480,6 +480,11 @@ bool qemu_shared_frame_publish_gl(QemuSharedFrameState *s,
             egl_texture_blit(s->gls, &dst_fb, &src_fb, !y_0_top);
             egl_texture_blend(s->gls, &dst_fb, &cur_fb, !y_0_top,
                               (int)pos_x, (int)pos_y, 1.0, 1.0);
+        } else {
+            warn_report("shared-frame-win32: qemu_gl_init_shader() failed; falling back");
+            eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                           EGL_NO_CONTEXT);
+            return false;
         }
     } else {
         GLint y1 = y_0_top ? (GLint)height : 0;

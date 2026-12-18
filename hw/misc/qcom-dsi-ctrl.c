@@ -90,9 +90,14 @@ struct QcomDsiCtrlState {
 
 static void dsi_ctrl_log(const char *fmt, ...)
 {
+    static bool initialized = false;
     static FILE *f = NULL;
-    if (!f) {
-        f = fopen("Z:\\Projects\\qemu_work\\dsi_ctrl.log", "w");
+    if (!initialized) {
+        initialized = true;
+        const char *path = g_getenv("QEMU_DSI_CTRL_LOG");
+        if (path && path[0] != '\0') {
+            f = fopen(path, "w");
+        }
     }
     if (f) {
         va_list ap;

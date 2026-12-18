@@ -288,6 +288,18 @@ static void early_egl_headless_init(DisplayOptions *opts)
     egl_init(opts->u.egl_headless.rendernode, mode, &error_fatal);
 }
 
+#ifdef WIN32
+static QemuSharedFrameState *s_egl_shm;
+
+static void egl_headless_shm_atexit(void)
+{
+    if (s_egl_shm) {
+        qemu_shared_frame_cleanup(s_egl_shm);
+        s_egl_shm = NULL;
+    }
+}
+#endif
+
 static void egl_headless_init(DisplayState *ds, DisplayOptions *opts)
 {
     QemuConsole *con;
@@ -309,6 +321,10 @@ static void egl_headless_init(DisplayState *ds, DisplayOptions *opts)
 #ifdef WIN32
         if (idx == 0) {
             edpy->shm = qemu_shared_frame_init();
+            if (edpy->shm) {
+                s_egl_shm = edpy->shm;
+                atexit(egl_headless_shm_atexit);
+            }
         }
 #endif
         ctx = g_new0(DisplayGLCtx, 1);

@@ -1330,8 +1330,20 @@ static void qcom_ufs_tm_bh(void *opaque) {
   }
 }
 
+static bool qcom_ufs_legacy_patch_enabled(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char *env = g_getenv("QEMU_UFS_LEGACY_KERNEL_PATCH");
+    cached = (env && strcmp(env, "1") == 0) ? 1 : 0;
+  }
+  return cached == 1;
+}
+
 static void qcom_check_and_apply_ram_fix(void) {
   static bool patch_applied = false;
+  if (!qcom_ufs_legacy_patch_enabled()) {
+    return;
+  }
   if (!patch_applied && current_cpu) {
     uint32_t patch[4] = {
         0x52800000, /* mov w0, #0     */
@@ -1466,14 +1478,17 @@ static void qcom_ufs_reset(DeviceState *dev) {
   s->attr_bBootLunEn = 1;
   s->attr_bCurrentPowerMode = 0x11;
 
-  /* Ensure query_flag stub in guest RAM returns 0 when x3 is NULL (fDeviceInit flag set) */
-  uint32_t patch[4] = {
-      0x52800000, /* mov w0, #0     */
-      0xb4000043, /* cbz x3, +8     */
-      0x3900007f, /* strb wzr, [x3] */
-      0xd65f03c0, /* ret            */
-  };
-  cpu_physical_memory_rw(0x80869b8c, (uint8_t *)patch, sizeof(patch), 1);
+  if (qcom_ufs_legacy_patch_enabled()) {
+    /* Ensure query_flag stub in guest RAM returns 0 when x3 is NULL (fDeviceInit flag set) */
+    uint32_t patch[4] = {
+        0x52800000, /* mov w0, #0     */
+        0xb4000043, /* cbz x3, +8     */
+        0x3900007f, /* strb wzr, [x3] */
+        0xd65f03c0, /* ret            */
+    };
+    cpu_physical_memory_rw(0x80869b8c, (uint8_t *)patch, sizeof(patch), 1);
+    ufs_log("[UFS_BOOT_FIX] Applied opted-in legacy query_flag patch at PA 0x80869b8c\n");
+  }
 }
 
 static uint64_t qcom_dummy_read(void *opaque, hwaddr offset, unsigned size) {
