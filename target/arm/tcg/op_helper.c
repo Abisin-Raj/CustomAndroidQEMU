@@ -17,6 +17,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+#include "qemu/guest-random.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -1745,6 +1746,417 @@ static bool hle_resolve_pages(CPUARMState *env, uint64_t addr, uint64_t len,
     return true;
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#include <libpng16/png.h>
+
+typedef struct {
+    uint64_t key_addr;
+    uint64_t key_len;
+    uint64_t nonce_addr;
+    uint64_t nonce_len;
+    uint64_t aad_addr;
+    uint64_t aad_len;
+    uint64_t in_addr;
+    uint64_t in_len;
+    uint64_t out_addr;
+    uint64_t tag_addr;
+    uint64_t tag_len;
+} HleAesGcmReq;
+
+typedef NTSTATUS (WINAPI *pfn_BCryptOpenAlgorithmProvider)(BCRYPT_ALG_HANDLE *, LPCWSTR, LPCWSTR, ULONG);
+typedef NTSTATUS (WINAPI *pfn_BCryptCloseAlgorithmProvider)(BCRYPT_ALG_HANDLE, ULONG);
+typedef NTSTATUS (WINAPI *pfn_BCryptSetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pfn_BCryptGenerateSymmetricKey)(BCRYPT_ALG_HANDLE, BCRYPT_KEY_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *pfn_BCryptDestroyKey)(BCRYPT_KEY_HANDLE);
+typedef NTSTATUS (WINAPI *pfn_BCryptEncrypt)(BCRYPT_KEY_HANDLE, PUCHAR, ULONG, VOID *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+typedef NTSTATUS (WINAPI *pfn_BCryptDecrypt)(BCRYPT_KEY_HANDLE, PUCHAR, ULONG, VOID *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+
+static bool hle_aes_gcm_cng(bool is_seal,
+                            const uint8_t *key, ULONG key_len,
+                            const uint8_t *nonce, ULONG nonce_len,
+                            const uint8_t *aad, ULONG aad_len,
+                            const uint8_t *in_buf, ULONG in_len,
+                            uint8_t *out_buf, uint8_t *tag, ULONG tag_len)
+{
+    static gsize init_once = 0;
+    static pfn_BCryptOpenAlgorithmProvider fn_open;
+    static pfn_BCryptCloseAlgorithmProvider fn_close;
+    static pfn_BCryptSetProperty fn_setprop;
+    static pfn_BCryptGenerateSymmetricKey fn_genkey;
+    static pfn_BCryptDestroyKey fn_destroy;
+    static pfn_BCryptEncrypt fn_encrypt;
+    static pfn_BCryptDecrypt fn_decrypt;
+    static bool cng_ok = false;
+
+    if (g_once_init_enter(&init_once)) {
+        HMODULE mod = LoadLibraryW(L"bcrypt.dll");
+        if (mod) {
+            fn_open = (pfn_BCryptOpenAlgorithmProvider)GetProcAddress(mod, "BCryptOpenAlgorithmProvider");
+            fn_close = (pfn_BCryptCloseAlgorithmProvider)GetProcAddress(mod, "BCryptCloseAlgorithmProvider");
+            fn_setprop = (pfn_BCryptSetProperty)GetProcAddress(mod, "BCryptSetProperty");
+            fn_genkey = (pfn_BCryptGenerateSymmetricKey)GetProcAddress(mod, "BCryptGenerateSymmetricKey");
+            fn_destroy = (pfn_BCryptDestroyKey)GetProcAddress(mod, "BCryptDestroyKey");
+            fn_encrypt = (pfn_BCryptEncrypt)GetProcAddress(mod, "BCryptEncrypt");
+            fn_decrypt = (pfn_BCryptDecrypt)GetProcAddress(mod, "BCryptDecrypt");
+            cng_ok = fn_open && fn_close && fn_setprop && fn_genkey &&
+                     fn_destroy && fn_encrypt && fn_decrypt;
+        }
+        g_once_init_leave(&init_once, 1);
+    }
+    if (!cng_ok) {
+        return false;
+    }
+
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE hkey = NULL;
+    bool ok = false;
+    if (fn_open(&alg, BCRYPT_AES_ALGORITHM, NULL, 0) != 0) {
+        return false;
+    }
+    if (fn_setprop(alg, BCRYPT_CHAINING_MODE,
+                   (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+                   sizeof(BCRYPT_CHAIN_MODE_GCM), 0) != 0) {
+        fn_close(alg, 0);
+        return false;
+    }
+    if (fn_genkey(alg, &hkey, NULL, 0, (PUCHAR)key, key_len, 0) != 0) {
+        fn_close(alg, 0);
+        return false;
+    }
+
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = (PUCHAR)nonce;
+    info.cbNonce = nonce_len;
+    info.pbAuthData = (PUCHAR)aad;
+    info.cbAuthData = aad_len;
+    info.pbTag = tag;
+    info.cbTag = tag_len;
+
+    ULONG result_len = 0;
+    NTSTATUS st = is_seal
+        ? fn_encrypt(hkey, (PUCHAR)in_buf, in_len, &info, NULL, 0,
+                     out_buf, in_len, &result_len, 0)
+        : fn_decrypt(hkey, (PUCHAR)in_buf, in_len, &info, NULL, 0,
+                     out_buf, in_len, &result_len, 0);
+    if (st == 0 && result_len == in_len) {
+        ok = true;
+    }
+
+    fn_destroy(hkey);
+    fn_close(alg, 0);
+    return ok;
+}
+
+typedef int (*pfn_WebPGetInfo)(const uint8_t *data, size_t data_size,
+                               int *width, int *height);
+typedef uint8_t *(*pfn_WebPDecodeRGBA)(const uint8_t *data, size_t data_size,
+                                       int *width, int *height);
+typedef void (*pfn_WebPFree)(void *ptr);
+
+/* Returns 0 on success, 2 if out_cap is too small (still writes w/h), 1 on error/fallback. */
+static int hle_webp_decode_rgba_win32(const uint8_t *in_data, size_t in_len,
+                                      uint8_t *out_rgba, size_t out_cap,
+                                      uint32_t *out_w, uint32_t *out_h)
+{
+    static gsize init_once = 0;
+    static pfn_WebPGetInfo fn_get_info;
+    static pfn_WebPDecodeRGBA fn_decode_rgba;
+    static pfn_WebPFree fn_free;
+    static bool webp_ok = false;
+
+    if (g_once_init_enter(&init_once)) {
+        HMODULE mod = LoadLibraryW(L"libwebp-7.dll");
+        if (mod) {
+            fn_get_info = (pfn_WebPGetInfo)GetProcAddress(mod, "WebPGetInfo");
+            fn_decode_rgba = (pfn_WebPDecodeRGBA)GetProcAddress(mod, "WebPDecodeRGBA");
+            fn_free = (pfn_WebPFree)GetProcAddress(mod, "WebPFree");
+            webp_ok = fn_get_info && fn_decode_rgba && fn_free;
+        }
+        g_once_init_leave(&init_once, 1);
+    }
+    if (!webp_ok) {
+        return 1;
+    }
+
+    int w = 0, h = 0;
+    if (!fn_get_info(in_data, in_len, &w, &h) || w <= 0 || h <= 0) {
+        return 1;
+    }
+    if (out_w) {
+        *out_w = (uint32_t)w;
+    }
+    if (out_h) {
+        *out_h = (uint32_t)h;
+    }
+    uint64_t needed = (uint64_t)w * (uint64_t)h * 4ULL;
+    if (needed == 0 || needed > 64ULL * 1024ULL * 1024ULL) {
+        return 1;
+    }
+    if (!out_rgba || out_cap < needed) {
+        return 2;
+    }
+
+    int dec_w = 0, dec_h = 0;
+    uint8_t *rgba = fn_decode_rgba(in_data, in_len, &dec_w, &dec_h);
+    if (!rgba || dec_w != w || dec_h != h) {
+        if (rgba) {
+            fn_free(rgba);
+        }
+        return 1;
+    }
+    memcpy(out_rgba, rgba, (size_t)needed);
+    fn_free(rgba);
+    return 0;
+}
+
+typedef int (*pfn_png_image_begin_read_from_memory)(png_imagep image,
+                                                    png_const_voidp memory,
+                                                    size_t size);
+typedef int (*pfn_png_image_finish_read)(png_imagep image,
+                                         png_const_colorp background,
+                                         void *buffer,
+                                         png_int_32 row_stride,
+                                         void *colormap);
+typedef void (*pfn_png_image_free)(png_imagep image);
+
+/* Returns 0 on success, 2 if out_cap is too small (still writes w/h), 1 on error/fallback. */
+static int hle_png_decode_rgba_win32(const uint8_t *in_data, size_t in_len,
+                                     uint8_t *out_rgba, size_t out_cap,
+                                     uint32_t *out_w, uint32_t *out_h)
+{
+    static gsize init_once = 0;
+    static pfn_png_image_begin_read_from_memory fn_begin;
+    static pfn_png_image_finish_read fn_finish;
+    static pfn_png_image_free fn_free;
+    static bool png_ok = false;
+
+    if (g_once_init_enter(&init_once)) {
+        HMODULE mod = LoadLibraryW(L"libpng16-16.dll");
+        if (mod) {
+            fn_begin = (pfn_png_image_begin_read_from_memory)GetProcAddress(
+                mod, "png_image_begin_read_from_memory");
+            fn_finish = (pfn_png_image_finish_read)GetProcAddress(
+                mod, "png_image_finish_read");
+            fn_free = (pfn_png_image_free)GetProcAddress(mod, "png_image_free");
+            png_ok = fn_begin && fn_finish && fn_free;
+        }
+        g_once_init_leave(&init_once, 1);
+    }
+    if (!png_ok) {
+        return 1;
+    }
+
+    png_image image;
+    memset(&image, 0, sizeof(image));
+    image.version = PNG_IMAGE_VERSION;
+    if (!fn_begin(&image, in_data, in_len) || image.width == 0 || image.height == 0) {
+        fn_free(&image);
+        return 1;
+    }
+
+    image.format = PNG_FORMAT_RGBA;
+    if (out_w) {
+        *out_w = (uint32_t)image.width;
+    }
+    if (out_h) {
+        *out_h = (uint32_t)image.height;
+    }
+    uint64_t needed = (uint64_t)image.width * (uint64_t)image.height * 4ULL;
+    if (needed == 0 || needed > 64ULL * 1024ULL * 1024ULL) {
+        fn_free(&image);
+        return 1;
+    }
+    if (!out_rgba || out_cap < needed) {
+        fn_free(&image);
+        return 2;
+    }
+
+    int ok = fn_finish(&image, NULL, out_rgba, 0, NULL);
+    fn_free(&image);
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    uint64_t in_addr;
+    uint64_t out_addr;
+    uint32_t in_frames;
+    uint32_t out_frames;
+    uint32_t channels;
+    uint32_t format; /* 0 = int16 interleaved, 1 = float32 interleaved */
+} HleAudioResampleReq;
+
+static bool hle_audio_resample_s16(const int16_t *in, uint32_t in_frames,
+                                   int16_t *out, uint32_t out_frames,
+                                   uint32_t channels)
+{
+    if (in_frames == 0 || out_frames == 0 || channels == 0) {
+        return false;
+    }
+    if (out_frames == 1 || in_frames == 1) {
+        for (uint32_t o = 0; o < out_frames; o++) {
+            memcpy(out + (size_t)o * channels, in, channels * sizeof(int16_t));
+        }
+        return true;
+    }
+    double scale = (double)(in_frames - 1) / (double)(out_frames - 1);
+    for (uint32_t o = 0; o < out_frames; o++) {
+        double pos = (double)o * scale;
+        uint32_t i0 = (uint32_t)pos;
+        uint32_t i1 = (i0 + 1 < in_frames) ? i0 + 1 : i0;
+        double frac = pos - (double)i0;
+        for (uint32_t c = 0; c < channels; c++) {
+            double v0 = (double)in[(size_t)i0 * channels + c];
+            double v1 = (double)in[(size_t)i1 * channels + c];
+            int32_t s = (int32_t)(v0 + (v1 - v0) * frac);
+            if (s > 32767) {
+                s = 32767;
+            } else if (s < -32768) {
+                s = -32768;
+            }
+            out[(size_t)o * channels + c] = (int16_t)s;
+        }
+    }
+    return true;
+}
+
+static bool hle_audio_resample_f32(const float *in, uint32_t in_frames,
+                                   float *out, uint32_t out_frames,
+                                   uint32_t channels)
+{
+    if (in_frames == 0 || out_frames == 0 || channels == 0) {
+        return false;
+    }
+    if (out_frames == 1 || in_frames == 1) {
+        for (uint32_t o = 0; o < out_frames; o++) {
+            memcpy(out + (size_t)o * channels, in, channels * sizeof(float));
+        }
+        return true;
+    }
+    double scale = (double)(in_frames - 1) / (double)(out_frames - 1);
+    for (uint32_t o = 0; o < out_frames; o++) {
+        double pos = (double)o * scale;
+        uint32_t i0 = (uint32_t)pos;
+        uint32_t i1 = (i0 + 1 < in_frames) ? i0 + 1 : i0;
+        float frac = (float)(pos - (double)i0);
+        for (uint32_t c = 0; c < channels; c++) {
+            float v0 = in[(size_t)i0 * channels + c];
+            float v1 = in[(size_t)i1 * channels + c];
+            out[(size_t)o * channels + c] = v0 + (v1 - v0) * frac;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    uint64_t model_addr;
+    uint64_t model_len;
+    uint64_t input_addr;
+    uint64_t input_len;
+    uint64_t output_addr;
+    uint64_t output_len;
+    uint32_t num_threads;
+    uint32_t flags;
+} HleTfliteInvokeReq;
+
+typedef void *(*pfn_TfLiteModelCreate)(const void *model_data, size_t model_size);
+typedef void (*pfn_TfLiteModelDelete)(void *model);
+typedef void *(*pfn_TfLiteInterpreterOptionsCreate)(void);
+typedef void (*pfn_TfLiteInterpreterOptionsDelete)(void *options);
+typedef void (*pfn_TfLiteInterpreterOptionsSetNumThreads)(void *options, int32_t num_threads);
+typedef void *(*pfn_TfLiteInterpreterCreate)(const void *model, const void *options);
+typedef void (*pfn_TfLiteInterpreterDelete)(void *interpreter);
+typedef int (*pfn_TfLiteInterpreterAllocateTensors)(void *interpreter);
+typedef void *(*pfn_TfLiteInterpreterGetInputTensor)(const void *interpreter, int32_t input_index);
+typedef const void *(*pfn_TfLiteInterpreterGetOutputTensor)(const void *interpreter, int32_t output_index);
+typedef int (*pfn_TfLiteTensorCopyFromBuffer)(void *tensor, const void *input_data, size_t input_data_size);
+typedef int (*pfn_TfLiteTensorCopyToBuffer)(const void *tensor, void *output_data, size_t output_data_size);
+typedef int (*pfn_TfLiteInterpreterInvoke)(void *interpreter);
+
+static bool hle_tflite_invoke_win32(const uint8_t *model_buf, size_t model_len,
+                                    const uint8_t *in_buf, size_t in_len,
+                                    uint8_t *out_buf, size_t out_len,
+                                    uint32_t num_threads)
+{
+    static gsize init_once = 0;
+    static pfn_TfLiteModelCreate fn_model_create;
+    static pfn_TfLiteModelDelete fn_model_delete;
+    static pfn_TfLiteInterpreterOptionsCreate fn_opts_create;
+    static pfn_TfLiteInterpreterOptionsDelete fn_opts_delete;
+    static pfn_TfLiteInterpreterOptionsSetNumThreads fn_opts_threads;
+    static pfn_TfLiteInterpreterCreate fn_interp_create;
+    static pfn_TfLiteInterpreterDelete fn_interp_delete;
+    static pfn_TfLiteInterpreterAllocateTensors fn_alloc;
+    static pfn_TfLiteInterpreterGetInputTensor fn_get_in;
+    static pfn_TfLiteInterpreterGetOutputTensor fn_get_out;
+    static pfn_TfLiteTensorCopyFromBuffer fn_copy_in;
+    static pfn_TfLiteTensorCopyToBuffer fn_copy_out;
+    static pfn_TfLiteInterpreterInvoke fn_invoke;
+    static bool tfl_ok = false;
+
+    if (g_once_init_enter(&init_once)) {
+        HMODULE mod = LoadLibraryW(L"tensorflowlite_c.dll");
+        if (mod) {
+            fn_model_create = (pfn_TfLiteModelCreate)GetProcAddress(mod, "TfLiteModelCreate");
+            fn_model_delete = (pfn_TfLiteModelDelete)GetProcAddress(mod, "TfLiteModelDelete");
+            fn_opts_create = (pfn_TfLiteInterpreterOptionsCreate)GetProcAddress(mod, "TfLiteInterpreterOptionsCreate");
+            fn_opts_delete = (pfn_TfLiteInterpreterOptionsDelete)GetProcAddress(mod, "TfLiteInterpreterOptionsDelete");
+            fn_opts_threads = (pfn_TfLiteInterpreterOptionsSetNumThreads)GetProcAddress(mod, "TfLiteInterpreterOptionsSetNumThreads");
+            fn_interp_create = (pfn_TfLiteInterpreterCreate)GetProcAddress(mod, "TfLiteInterpreterCreate");
+            fn_interp_delete = (pfn_TfLiteInterpreterDelete)GetProcAddress(mod, "TfLiteInterpreterDelete");
+            fn_alloc = (pfn_TfLiteInterpreterAllocateTensors)GetProcAddress(mod, "TfLiteInterpreterAllocateTensors");
+            fn_get_in = (pfn_TfLiteInterpreterGetInputTensor)GetProcAddress(mod, "TfLiteInterpreterGetInputTensor");
+            fn_get_out = (pfn_TfLiteInterpreterGetOutputTensor)GetProcAddress(mod, "TfLiteInterpreterGetOutputTensor");
+            fn_copy_in = (pfn_TfLiteTensorCopyFromBuffer)GetProcAddress(mod, "TfLiteTensorCopyFromBuffer");
+            fn_copy_out = (pfn_TfLiteTensorCopyToBuffer)GetProcAddress(mod, "TfLiteTensorCopyToBuffer");
+            fn_invoke = (pfn_TfLiteInterpreterInvoke)GetProcAddress(mod, "TfLiteInterpreterInvoke");
+            tfl_ok = fn_model_create && fn_model_delete && fn_opts_create &&
+                     fn_opts_delete && fn_opts_threads && fn_interp_create &&
+                     fn_interp_delete && fn_alloc && fn_get_in && fn_get_out &&
+                     fn_copy_in && fn_copy_out && fn_invoke;
+        }
+        g_once_init_leave(&init_once, 1);
+    }
+    if (!tfl_ok) {
+        return false;
+    }
+
+    void *model = fn_model_create(model_buf, model_len);
+    if (!model) {
+        return false;
+    }
+    void *opts = fn_opts_create();
+    if (!opts) {
+        fn_model_delete(model);
+        return false;
+    }
+    fn_opts_threads(opts, (num_threads > 0 && num_threads <= 16) ? (int32_t)num_threads : 4);
+    void *interp = fn_interp_create(model, opts);
+    fn_opts_delete(opts);
+    if (!interp) {
+        fn_model_delete(model);
+        return false;
+    }
+
+    bool ok = false;
+    if (fn_alloc(interp) == 0) {
+        void *in_t = fn_get_in(interp, 0);
+        const void *out_t = fn_get_out(interp, 0);
+        if (in_t && out_t &&
+            fn_copy_in(in_t, in_buf, in_len) == 0 &&
+            fn_invoke(interp) == 0 &&
+            fn_copy_out(out_t, out_buf, out_len) == 0) {
+            ok = true;
+        }
+    }
+    fn_interp_delete(interp);
+    fn_model_delete(model);
+    return ok;
+}
+#endif
+
 void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
 {
     uint64_t op = env->xregs[8];
@@ -2399,6 +2811,359 @@ void HELPER(arm64_hle_call)(CPUARMState *env, uint32_t mmu_idx)
         env->xregs[0] = 0;
         env->xregs[8] = 0;
         return;
+    }
+    case 27: /* hle_sha1(buf=x0, len=x1, out_20=x2) -> x8=0 on ok */
+    case 28: /* hle_sha256(buf=x0, len=x1, out_32=x2) -> x8=0 on ok */ {
+        uint64_t src = env->xregs[0];
+        uint64_t len = env->xregs[1];
+        uint64_t out_addr = env->xregs[2];
+        bool is_sha256 = (op == 28);
+        gsize digest_len = is_sha256 ? 32 : 20;
+        uint8_t digest[32];
+
+        if ((src >> 56) != 0 || (out_addr >> 56) != 0 ||
+            len > HLE_COMP_MAX || out_addr == 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (!hle_resolve_pages(env, out_addr, digest_len, MMU_DATA_STORE,
+                               mmu_idx, dst_p, &nd)) {
+            env->xregs[8] = 1;
+            return;
+        }
+
+        GChecksum *ck = g_checksum_new(is_sha256 ? G_CHECKSUM_SHA256 : G_CHECKSUM_SHA1);
+        if (!ck) {
+            env->xregs[8] = 1;
+            return;
+        }
+
+        uint64_t off = 0;
+        bool ok = true;
+        while (off < len) {
+            uint64_t cur = src + off;
+            uint32_t pg_off = (uint32_t)(cur & ~TARGET_PAGE_MASK);
+            uint64_t chunk = MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            void *h_src = tlb_vaddr_to_host(env, cur & TARGET_PAGE_MASK,
+                                            MMU_DATA_LOAD, (int)mmu_idx);
+            if (!h_src) {
+                ok = false;
+                break;
+            }
+            g_checksum_update(ck, (const guchar *)((const uint8_t *)h_src + pg_off),
+                              (gssize)chunk);
+            off += chunk;
+        }
+
+        if (!ok) {
+            g_checksum_free(ck);
+            env->xregs[8] = 1;
+            return;
+        }
+
+        g_checksum_get_digest(ck, digest, &digest_len);
+        g_checksum_free(ck);
+
+        /* Write digest back to guest (may cross a page boundary). */
+        uint64_t woff = 0;
+        while (woff < digest_len) {
+            uint64_t pos = out_addr + woff;
+            uint32_t pg_off = (uint32_t)(pos & ~TARGET_PAGE_MASK);
+            uint64_t chunk = MIN(digest_len - woff, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            uint32_t di = (uint32_t)(((pos & TARGET_PAGE_MASK) - (out_addr & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            memcpy(dst_p[di] + pg_off, digest + woff, (size_t)chunk);
+            woff += chunk;
+        }
+        env->xregs[0] = out_addr;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 29: /* hle_getrandom(buf=x0, len=x1) -> x0=bytes_written, x8=0 on ok */ {
+        uint64_t dst = env->xregs[0];
+        uint64_t len = env->xregs[1];
+        if ((dst >> 56) != 0 || dst == 0 || len == 0 || len > HLE_MAX_BYTES) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (!hle_resolve_pages(env, dst, len, MMU_DATA_STORE,
+                               mmu_idx, dst_p, &nd)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint64_t off = 0;
+        while (off < len) {
+            uint64_t pos = dst + off;
+            uint32_t pg_off = (uint32_t)(pos & ~TARGET_PAGE_MASK);
+            uint64_t chunk = MIN(len - off, (uint64_t)(TARGET_PAGE_SIZE - pg_off));
+            uint32_t di = (uint32_t)(((pos & TARGET_PAGE_MASK) - (dst & TARGET_PAGE_MASK)) >> TARGET_PAGE_BITS);
+            if (qemu_guest_getrandom(dst_p[di] + pg_off, (size_t)chunk, NULL) != 0) {
+                env->xregs[8] = 1;
+                return;
+            }
+            off += chunk;
+        }
+        env->xregs[0] = len;
+        env->xregs[8] = 0;
+        return;
+    }
+    case 30: /* hle_aes_gcm_seal(req_ptr=x0) -> x8=0 on ok */
+    case 31: /* hle_aes_gcm_open(req_ptr=x0) -> x8=0 on ok */ {
+#ifdef _WIN32
+        uint64_t req_addr = env->xregs[0];
+        HleAesGcmReq req;
+        if ((req_addr >> 56) != 0 || req_addr == 0 ||
+            !hle_copy_from_guest(env, mmu_idx, (uint8_t *)&req, req_addr, sizeof(req))) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if ((req.key_len != 16 && req.key_len != 32) ||
+            req.nonce_len != 12 || req.tag_len != 16 ||
+            req.in_len > HLE_COMP_MAX || req.aad_len > 65536) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t key[32], nonce[12], tag[16];
+        if (!hle_copy_from_guest(env, mmu_idx, key, req.key_addr, req.key_len) ||
+            !hle_copy_from_guest(env, mmu_idx, nonce, req.nonce_addr, req.nonce_len)) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *aad = req.aad_len ? g_malloc((gsize)req.aad_len) : NULL;
+        uint8_t *in_buf = req.in_len ? g_malloc((gsize)req.in_len) : NULL;
+        uint8_t *out_buf = req.in_len ? g_malloc((gsize)req.in_len) : NULL;
+        bool ok = true;
+        if (req.aad_len && !hle_copy_from_guest(env, mmu_idx, aad, req.aad_addr, req.aad_len)) {
+            ok = false;
+        }
+        if (ok && req.in_len && !hle_copy_from_guest(env, mmu_idx, in_buf, req.in_addr, req.in_len)) {
+            ok = false;
+        }
+        if (ok && op == 31 && !hle_copy_from_guest(env, mmu_idx, tag, req.tag_addr, req.tag_len)) {
+            ok = false;
+        }
+        if (ok) {
+            ok = hle_aes_gcm_cng(op == 30, key, (ULONG)req.key_len,
+                                 nonce, (ULONG)req.nonce_len,
+                                 aad, (ULONG)req.aad_len,
+                                 in_buf, (ULONG)req.in_len,
+                                 out_buf, tag, (ULONG)req.tag_len);
+        }
+        if (ok && req.in_len && !hle_copy_to_guest(env, mmu_idx, req.out_addr, out_buf, req.in_len)) {
+            ok = false;
+        }
+        if (ok && op == 30 && !hle_copy_to_guest(env, mmu_idx, req.tag_addr, tag, req.tag_len)) {
+            ok = false;
+        }
+        g_free(aad);
+        g_free(in_buf);
+        g_free(out_buf);
+        env->xregs[8] = ok ? 0 : 1;
+        return;
+#else
+        env->xregs[8] = 1;
+        return;
+#endif
+    }
+    case 32: { /* hle_webp_decode_rgba: x0=in, x1=in_len, x2=out_rgba, x3=out_cap, x4=out_w*, x5=out_h* */
+#ifndef _WIN32
+        env->xregs[8] = 1;
+        return;
+#else
+        uint64_t in_addr = env->xregs[0];
+        uint64_t in_len = env->xregs[1];
+        uint64_t out_addr = env->xregs[2];
+        uint64_t out_cap = env->xregs[3];
+        uint64_t out_w_addr = env->xregs[4];
+        uint64_t out_h_addr = env->xregs[5];
+        if (in_addr == 0 || in_len == 0 || in_len > 16ULL * 1024ULL * 1024ULL ||
+            out_cap > 64ULL * 1024ULL * 1024ULL) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *in_buf = g_malloc((size_t)in_len);
+        if (!hle_copy_from_guest(env, mmu_idx, in_buf, in_addr, (size_t)in_len)) {
+            g_free(in_buf);
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t w = 0, h = 0;
+        uint8_t *out_buf = (out_addr != 0 && out_cap > 0) ? g_malloc((size_t)out_cap) : NULL;
+        int rc = hle_webp_decode_rgba_win32(in_buf, (size_t)in_len,
+                                            out_buf, (size_t)out_cap, &w, &h);
+        g_free(in_buf);
+        if (rc == 0 || rc == 2) {
+            if (out_w_addr != 0 &&
+                !hle_copy_to_guest(env, mmu_idx, out_w_addr, &w, sizeof(w))) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+            if (out_h_addr != 0 &&
+                !hle_copy_to_guest(env, mmu_idx, out_h_addr, &h, sizeof(h))) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+        }
+        if (rc == 0) {
+            size_t out_bytes = (size_t)w * (size_t)h * 4U;
+            if (!out_buf ||
+                !hle_copy_to_guest(env, mmu_idx, out_addr, out_buf, out_bytes)) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+        }
+        g_free(out_buf);
+        env->xregs[8] = (uint64_t)rc;
+        return;
+#endif
+    }
+    case 33: { /* hle_png_decode_rgba: x0=in, x1=in_len, x2=out_rgba, x3=out_cap, x4=out_w*, x5=out_h* */
+#ifndef _WIN32
+        env->xregs[8] = 1;
+        return;
+#else
+        uint64_t in_addr = env->xregs[0];
+        uint64_t in_len = env->xregs[1];
+        uint64_t out_addr = env->xregs[2];
+        uint64_t out_cap = env->xregs[3];
+        uint64_t out_w_addr = env->xregs[4];
+        uint64_t out_h_addr = env->xregs[5];
+        if (in_addr == 0 || in_len == 0 || in_len > 16ULL * 1024ULL * 1024ULL ||
+            out_cap > 64ULL * 1024ULL * 1024ULL) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *in_buf = g_malloc((size_t)in_len);
+        if (!hle_copy_from_guest(env, mmu_idx, in_buf, in_addr, (size_t)in_len)) {
+            g_free(in_buf);
+            env->xregs[8] = 1;
+            return;
+        }
+        uint32_t w = 0, h = 0;
+        uint8_t *out_buf = (out_addr != 0 && out_cap > 0) ? g_malloc((size_t)out_cap) : NULL;
+        int rc = hle_png_decode_rgba_win32(in_buf, (size_t)in_len,
+                                           out_buf, (size_t)out_cap, &w, &h);
+        g_free(in_buf);
+        if (rc == 0 || rc == 2) {
+            if (out_w_addr != 0 &&
+                !hle_copy_to_guest(env, mmu_idx, out_w_addr, &w, sizeof(w))) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+            if (out_h_addr != 0 &&
+                !hle_copy_to_guest(env, mmu_idx, out_h_addr, &h, sizeof(h))) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+        }
+        if (rc == 0) {
+            size_t out_bytes = (size_t)w * (size_t)h * 4U;
+            if (!out_buf ||
+                !hle_copy_to_guest(env, mmu_idx, out_addr, out_buf, out_bytes)) {
+                g_free(out_buf);
+                env->xregs[8] = 1;
+                return;
+            }
+        }
+        g_free(out_buf);
+        env->xregs[8] = (uint64_t)rc;
+        return;
+#endif
+    }
+    case 34: { /* hle_audio_decode_batch (linear PCM resampler): x0=HleAudioResampleReq* */
+#ifndef _WIN32
+        env->xregs[8] = 1;
+        return;
+#else
+        uint64_t req_addr = env->xregs[0];
+        if (req_addr == 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        HleAudioResampleReq req;
+        if (!hle_copy_from_guest(env, mmu_idx, &req, req_addr, sizeof(req))) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (req.in_addr == 0 || req.out_addr == 0 ||
+            req.in_frames == 0 || req.out_frames == 0 ||
+            req.in_frames > (1U << 20) || req.out_frames > (1U << 20) ||
+            req.channels == 0 || req.channels > 8 ||
+            req.format > 1) {
+            env->xregs[8] = 1;
+            return;
+        }
+        size_t elem_size = (req.format == 0) ? sizeof(int16_t) : sizeof(float);
+        size_t in_bytes = (size_t)req.in_frames * req.channels * elem_size;
+        size_t out_bytes = (size_t)req.out_frames * req.channels * elem_size;
+        if (in_bytes > 16ULL * 1024ULL * 1024ULL ||
+            out_bytes > 16ULL * 1024ULL * 1024ULL) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *in_buf = g_malloc(in_bytes);
+        uint8_t *out_buf = g_malloc(out_bytes);
+        if (!hle_copy_from_guest(env, mmu_idx, in_buf, req.in_addr, in_bytes)) {
+            g_free(in_buf);
+            g_free(out_buf);
+            env->xregs[8] = 1;
+            return;
+        }
+        bool ok = (req.format == 0)
+            ? hle_audio_resample_s16((const int16_t *)in_buf, req.in_frames,
+                                     (int16_t *)out_buf, req.out_frames, req.channels)
+            : hle_audio_resample_f32((const float *)in_buf, req.in_frames,
+                                     (float *)out_buf, req.out_frames, req.channels);
+        if (ok) {
+            ok = hle_copy_to_guest(env, mmu_idx, req.out_addr, out_buf, out_bytes);
+        }
+        g_free(in_buf);
+        g_free(out_buf);
+        env->xregs[8] = ok ? 0 : 1;
+        return;
+#endif
+    }
+    case 35: { /* hle_tflite_invoke: x0=HleTfliteInvokeReq* */
+#ifndef _WIN32
+        env->xregs[8] = 1;
+        return;
+#else
+        uint64_t req_addr = env->xregs[0];
+        if (req_addr == 0) {
+            env->xregs[8] = 1;
+            return;
+        }
+        HleTfliteInvokeReq req;
+        if (!hle_copy_from_guest(env, mmu_idx, &req, req_addr, sizeof(req))) {
+            env->xregs[8] = 1;
+            return;
+        }
+        if (req.model_addr == 0 || req.model_len == 0 || req.model_len > 64ULL * 1024ULL * 1024ULL ||
+            req.input_addr == 0 || req.input_len == 0 || req.input_len > 32ULL * 1024ULL * 1024ULL ||
+            req.output_addr == 0 || req.output_len == 0 || req.output_len > 32ULL * 1024ULL * 1024ULL) {
+            env->xregs[8] = 1;
+            return;
+        }
+        uint8_t *model_buf = g_malloc((size_t)req.model_len);
+        uint8_t *in_buf = g_malloc((size_t)req.input_len);
+        uint8_t *out_buf = g_malloc((size_t)req.output_len);
+        bool ok = hle_copy_from_guest(env, mmu_idx, model_buf, req.model_addr, (size_t)req.model_len) &&
+                  hle_copy_from_guest(env, mmu_idx, in_buf, req.input_addr, (size_t)req.input_len) &&
+                  hle_tflite_invoke_win32(model_buf, (size_t)req.model_len,
+                                          in_buf, (size_t)req.input_len,
+                                          out_buf, (size_t)req.output_len,
+                                          req.num_threads) &&
+                  hle_copy_to_guest(env, mmu_idx, req.output_addr, out_buf, (size_t)req.output_len);
+        g_free(model_buf);
+        g_free(in_buf);
+        g_free(out_buf);
+        env->xregs[8] = ok ? 0 : 1;
+        return;
+#endif
     }
     default:
         env->xregs[8] = 1;
